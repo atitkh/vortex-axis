@@ -410,6 +410,7 @@ const TOOL_READS = {
 
 export function ToolsPage() {
   const [d, load, error] = useLoad("/admin/mcp", 10_000);
+  const [oa, loadOa] = useLoad("/admin/oauth", 10_000);
   const [tryName, setTryName] = useState("");
   const [made, setMade] = useState("");
   const tokenName = useRef();
@@ -418,6 +419,7 @@ export function ToolsPage() {
     ...Object.fromEntries(d.tools.map((t) => [`tool:${t.name}`, t.enabled])),
     desktopBlocked: (d.desktopBlocked ?? []).join(", "),
     mcpPublic: d.public,
+    ...(oa ? { oauthEnabled: oa.enabled } : {}),
   };
   const form = useForm(entity, saved);
   if (!d) return html`<${Head} page="tools" />${error ? html`<p class="msg bad">${error}</p>` : html`<${Loading} />`}`;
@@ -427,11 +429,14 @@ export function ToolsPage() {
     const rest = {};
     if (keys.has("desktopBlocked")) rest.desktopBlocked = v.desktopBlocked;
     if (keys.has("mcpPublic")) rest.mcpPublic = Boolean(v.mcpPublic);
+    if (keys.has("oauthEnabled")) rest.oauthEnabled = Boolean(v.oauthEnabled);
     if (Object.keys(rest).length) await api("PATCH", "/admin/integrations", rest);
     await load();
+    await loadOa();
   };
   const words = (staged) => {
     const keys = Object.keys(staged);
+    if (keys.length === 1 && keys[0] === "oauthEnabled") return `OAuth apps are ${staged.oauthEnabled ? "on" : "off"}.`;
     if (keys.length === 1 && keys[0].startsWith("tool:")) return `${keys[0].slice(5)} is ${staged[keys[0]] ? "on" : "off"} for every agent.`;
     if (keys.length === 1 && keys[0] === "desktopBlocked") {
       const list = String(staged.desktopBlocked).split(",").map((s) => s.trim()).filter(Boolean);
@@ -525,7 +530,85 @@ export function ToolsPage() {
           : null}
       </div>
     </section>
+    <${OAuthApps} oa=${oa} reload=${loadOa} form=${form} />
     <${SaveBar} entity=${entity} save=${save} floating />`;
+}
+
+/** The OAuth apps of the MCP door: the switch (staged with the page), the clients, and a form for a pre-registered one. */
+function OAuthApps({ oa, reload, form }) {
+  const [made, setMade] = useState(null);
+  const name = useRef();
+  const uris = useRef();
+  const conf = useRef();
+  if (!oa) return null;
+  const on = Boolean(form.value("oauthEnabled"));
+  const host = (u) => {
+    try {
+      return new URL(u).host || u;
+    } catch {
+      return u;
+    }
+  };
+  const discovery = `${location.origin}/.well-known/oauth-protected-resource`;
+  const add = async () => {
+    const list = uris.current.value.split("\n").map((s) => s.trim()).filter(Boolean);
+    const r = await api("POST", "/admin/oauth/clients", { name: name.current.value, redirect_uris: list, confidential: conf.current.checked });
+    name.current.value = "";
+    uris.current.value = "";
+    conf.current.checked = false;
+    setMade(r);
+    await reload();
+  };
+  const revokeTokens = async (c) => {
+    if (!(await ask({ title: `Revoke the tokens of ${c.name}?`, body: "The app is signed out at once and must ask again.", confirm: "Revoke", danger: true }))) return;
+    const r = await api("POST", `/admin/oauth/clients/${encodeURIComponent(c.id)}/revoke-tokens`);
+    toast(`${plural(r.revoked ?? 0, "token")} of ${c.name} revoked.`);
+    await reload();
+  };
+  const remove = async (c) => {
+    if (!(await ask({ title: `Delete ${c.name}?`, body: "The app and all its tokens are removed. It has to be registered again to connect.", confirm: "Delete", danger: true }))) return;
+    await api("DELETE", `/admin/oauth/clients/${encodeURIComponent(c.id)}`);
+    toast(`${c.name} is deleted.`);
+    await reload();
+  };
+  return html`<section class="card" id="oauth-card">
+    <div class="card-h"><h3>OAuth apps</h3><span class="dim sm">Lets an app such as a chat service connect by MCP after you approve it, with no token to paste.</span></div>
+    <div class="card-b fgrid">
+      <${F} label="OAuth for MCP" dirty=${form.dirty("oauthEnabled")} help="Off: the MCP address answers only to the tokens made above. On: apps may register themselves and ask you to approve them.">
+        <${Switch} form=${form} k="oauthEnabled" label="Let apps connect with OAuth" />
+      </${F}>
+      ${on && oa.enabled
+        ? html`<${F} label="Discovery address" help="Give an app the MCP address; it finds the rest here.">
+            <div class="inline"><input class="field mono grow" id="oauth-url" readonly value=${discovery} /><button type="button" class="btn sm" onClick=${(e) => copy(discovery, e.currentTarget.previousElementSibling)}>Copy</button></div>
+          </${F}>`
+        : null}
+      ${oa.clients.length
+        ? html`<div class="tablebox"><table class="t" id="oauth-clients"><thead><tr><th>App</th><th>How</th><th>Redirects to</th><th>Tokens</th><th>Last used</th><th></th></tr></thead><tbody>
+            ${oa.clients.map((c) => html`<tr key=${c.id}><td>${c.name}</td><td class="dim">${c.source === "admin" ? "added here" : "registered itself"}</td>
+              <td class="dim">${[...new Set(c.redirectUris.map(host))].join(", ")}</td><td class="dim">${c.activeTokens}</td><td class="dim">${c.lastUsedAt ? ago(c.lastUsedAt) : "never"}</td>
+              <td class="acts"><${Button} class="btn sm" run=${() => revokeTokens(c)}>Revoke tokens</${Button}><${Button} class="btn sm danger" run=${() => remove(c)}>Delete</${Button}></td></tr>`)}
+          </tbody></table></div>`
+        : html`<p class="empty" id="oauth-clients">No apps yet.</p>`}
+      <${F} label="Add a pre-registered app" help="For an app that cannot register itself. One redirect address per line. A confidential app also gets a secret.">
+        <div class="inline add">
+          <input class="field grow" id="oauth-name" placeholder="Name of the app" maxlength="60" spellcheck="false" ref=${name} />
+        </div>
+        <textarea class="field mono" id="oauth-uris" rows="3" placeholder="https://app.example.com/callback" spellcheck="false" ref=${uris}></textarea>
+        <label class="inline"><input type="checkbox" id="oauth-conf" ref=${conf} /> Confidential (has a client secret)</label>
+        <div class="inline add"><${Button} class="btn primary" id="oauth-new" run=${add}>Add the app</${Button}></div>
+      </${F}>
+      ${made
+        ? html`<div class="newtoken" id="oauth-made">
+            <p class="msg good">${made.client_secret ? "Copy the client id and secret now. The secret is not shown again." : "Copy the client id."}</p>
+            <div class="inline"><input class="field mono grow" id="oauth-made-id" readonly value=${made.client_id} /><button type="button" class="btn sm" onClick=${(e) => copy(made.client_id, e.currentTarget.previousElementSibling)}>Copy id</button></div>
+            ${made.client_secret
+              ? html`<div class="inline"><input class="field mono grow" id="oauth-made-secret" readonly value=${made.client_secret} /><button type="button" class="btn sm" onClick=${(e) => copy(made.client_secret, e.currentTarget.previousElementSibling)}>Copy secret</button></div>`
+              : null}
+            <div class="inline"><button type="button" class="btn sm ghost" onClick=${() => setMade(null)}>Done</button></div>
+          </div>`
+        : null}
+    </div>
+  </section>`;
 }
 
 /** What an empty "Send to" means for each tool, in the tool's own terms. */
