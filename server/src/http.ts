@@ -1,7 +1,7 @@
 import type { Timers } from "./timers.js";
 import type { Reminders } from "./reminders.js";
 import { describeWhen } from "./recurrence.js";
-import { createHash, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { createReadStream, mkdtempSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import { tmpdir } from "node:os";
@@ -85,6 +85,49 @@ async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promis
   } catch {
     throw new HttpError(400, "request body is not valid JSON");
   }
+}
+
+/** Text made safe to put inside HTML. */
+function escapeHtml(text: string): string {
+  return text.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
+}
+
+/** Fills the consent form with the admin token this browser already keeps from the admin page (same origin). */
+const CONSENT_SCRIPT = `(function () {
+  var field = document.getElementById("admin_token");
+  var kept = "";
+  try { kept = localStorage.getItem("axis-admin-token") || sessionStorage.getItem("axis-admin-token") || ""; } catch (e) {}
+  if (field && kept && !field.value) {
+    field.value = kept;
+    var row = document.getElementById("token-row");
+    if (row) row.hidden = true;
+    var note = document.getElementById("signed-in");
+    if (note) note.hidden = false;
+  }
+})();
+`;
+
+/** An OAuth page (consent or error): never cached, never framed, scripts only from Axis, forms only to Axis and `formTarget`. */
+function sendOAuthPage(res: ServerResponse, status: number, title: string, inner: string, formTarget?: string): void {
+  const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${escapeHtml(title)}</title><style>body{font:16px/1.5 system-ui,sans-serif;max-width:32rem;margin:3rem auto;padding:0 1rem;color:#222}h1{font-size:1.4rem}.box{border:1px solid #ccc;border-radius:8px;padding:1rem 1.25rem}button{font:inherit;padding:.5rem 1.25rem;margin-right:.5rem;border-radius:6px;border:1px solid #888;cursor:pointer}button.go{background:#1a5fd0;color:#fff;border-color:#1a5fd0}input{font:inherit;width:100%;box-sizing:border-box;padding:.4rem}.err{color:#a00}.muted{color:#666;font-size:.9rem}</style></head><body>${inner}</body></html>`;
+  const formAction = ["'self'", formTarget].filter(Boolean).join(" ");
+  res.writeHead(status, {
+    ...SECURITY_HEADERS,
+    "content-type": "text/html; charset=utf-8",
+    "content-length": Buffer.byteLength(html),
+    "cache-control": "no-store",
+    pragma: "no-cache",
+    "content-security-policy": `default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
+  });
+  res.end(html);
+}
+
+/** Sends the browser back to a redirect URI that was checked against the client's list, with the answer in the query. */
+function redirectBack(res: ServerResponse, redirectUri: string, params: Record<string, string | undefined>): void {
+  const target = new URL(redirectUri);
+  for (const [key, value] of Object.entries(params)) if (value !== undefined) target.searchParams.set(key, value);
+  res.writeHead(302, { ...SECURITY_HEADERS, location: target.toString(), "cache-control": "no-store", "content-length": 0 });
+  res.end();
 }
 
 /** An OAuth error body (RFC 6749 5.2), never cached. */
@@ -313,6 +356,9 @@ export function createHttpHandler(deps: HttpDeps) {
   /** Dynamic registrations per address in the last hour. */
   const registrations = new Map<string, number[]>();
   const REGISTRATIONS_PER_HOUR = 10;
+  /** Authorization requests waiting on the consent page, by their CSRF token: the checked parameters live here, not in the form. */
+  const pendingConsents = new Map<string, { clientId: string; redirectUri: string; codeChallenge: string; resource: string; state?: string; expires: number }>();
+  const CONSENT_TTL_MS = 10 * 60_000;
 
   const mcp = deps.tools && deps.invoke ? createMcpHandler({ tools: deps.tools, invoke: deps.invoke, version: deps.version ?? "" }) : undefined;
   /** Wrong agent tokens per address, shut out the same way wrong admin tokens are. */
@@ -366,7 +412,8 @@ export function createHttpHandler(deps: HttpDeps) {
     throw new HttpError(404, "not found");
   }
 
-  function requireAdmin(req: IncomingMessage): void {
+  /** Checks the admin token: the Bearer header, or `formToken` when the token came in a form (the OAuth consent page). */
+  function requireAdmin(req: IncomingMessage, formToken?: string): void {
     if (!config.adminToken)
       throw new HttpError(503, config.adminTokenTooShort ? "admin API is disabled: AXIS_ADMIN_TOKEN is too short (24 characters or more)" : "admin API is disabled: AXIS_ADMIN_TOKEN is not set");
     const address = addressOf(req);
@@ -376,7 +423,7 @@ export function createHttpHandler(deps: HttpDeps) {
       adminFailures.delete(address);
     }
     const header = req.headers.authorization ?? "";
-    const given = Buffer.from(header.startsWith("Bearer ") ? header.slice(7) : "");
+    const given = Buffer.from(formToken ?? (header.startsWith("Bearer ") ? header.slice(7) : ""));
     const expected = Buffer.from(config.adminToken);
     if (given.length !== expected.length || !timingSafeEqual(given, expected)) {
       // A request with no token at all is the sign-in page asking, not a guess.
@@ -810,9 +857,103 @@ export function createHttpHandler(deps: HttpDeps) {
         });
       }
 
+      if (url.pathname === "/oauth/consent.js") {
+        if (method !== "GET") throw new HttpError(405, "GET only");
+        res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "text/javascript; charset=utf-8", "content-length": Buffer.byteLength(CONSENT_SCRIPT), "cache-control": "no-store" });
+        res.end(CONSENT_SCRIPT);
+        return;
+      }
+
       if (url.pathname === "/oauth/authorize") {
-        // TODO(OAuth batch 3): the consent page, approved by a signed-in admin only.
-        throw new HttpError(501, "authorization is not built yet");
+        // Approving is admin work, and the admin side does not exist under a public name.
+        const localOnly = () =>
+          sendOAuthPage(res, 403, "Approve on the local network", `<h1>Approve on the local network</h1><p>An app can only be allowed in from the local network, where the VorteX Axis admin page is. Open this link there.</p>`);
+        if (method === "GET") {
+          const q = url.searchParams;
+          const clientId = q.get("client_id") ?? "";
+          const client = clientId && q.getAll("client_id").length === 1 ? oauth.getClient(clientId) : undefined;
+          if (!client) return sendOAuthPage(res, 400, "Unknown app", `<h1>Unknown app</h1><p class="err">This app is not known to VorteX Axis (client_id missing or wrong). Nothing was shared.</p>`);
+          const redirectUri = q.get("redirect_uri") ?? "";
+          // Never send the browser anywhere the app did not register exactly.
+          if (q.getAll("redirect_uri").length !== 1 || !client.redirectUris.includes(redirectUri)) {
+            return sendOAuthPage(res, 400, "Wrong return address", `<h1>Wrong return address</h1><p class="err">The return address in this request is not one that ${escapeHtml(client.name)} registered. Nothing was shared.</p>`);
+          }
+          const state = q.get("state") ?? undefined;
+          const fail = (error: string, description: string) => redirectBack(res, redirectUri, { error, error_description: description, state });
+          for (const key of new Set(q.keys())) if (q.getAll(key).length > 1) return fail("invalid_request", `${key} was given more than once`);
+          if (q.get("response_type") !== "code") return fail("unsupported_response_type", "response_type must be code");
+          const codeChallenge = q.get("code_challenge") ?? "";
+          if (!/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)) return fail("invalid_request", "code_challenge (PKCE, S256) is needed");
+          if (q.get("code_challenge_method") !== "S256") return fail("invalid_request", "code_challenge_method must be S256");
+          const askedResource = q.get("resource") ?? undefined;
+          if (askedResource !== undefined && !resources.has(askedResource)) return fail("invalid_target", `resource must be ${base}/mcp`);
+          if (isPublic(req)) return localOnly();
+          // The grant is bound to this address, so a token made here is not taken under another name.
+          const resource = askedResource ?? `${base}/mcp`;
+          const at = now();
+          for (const [key, value] of pendingConsents) if (value.expires <= at) pendingConsents.delete(key);
+          if (pendingConsents.size >= 200) pendingConsents.delete(pendingConsents.keys().next().value!);
+          const csrf = randomBytes(24).toString("base64url");
+          pendingConsents.set(csrf, { clientId: client.id, redirectUri, codeChallenge, resource, ...(state !== undefined ? { state } : {}), expires: at + CONSENT_TTL_MS });
+          return sendConsentPage(client.name, redirectUri, csrf, 200, "");
+        }
+        if (method === "POST") {
+          if (isPublic(req)) return localOnly();
+          if (!/^application\/x-www-form-urlencoded\b/i.test(String(req.headers["content-type"] ?? ""))) throw new HttpError(400, "send the form as application/x-www-form-urlencoded");
+          const form = new URLSearchParams((await readBytes(req, 8_192)).toString("utf8"));
+          const csrf = form.get("csrf") ?? "";
+          const pending = pendingConsents.get(csrf);
+          if (!pending || pending.expires <= now()) {
+            pendingConsents.delete(csrf);
+            return sendOAuthPage(res, 400, "Request expired", `<h1>This request has expired</h1><p class="err">Start again from the app. Nothing was shared.</p>`);
+          }
+          // A form posted from another site is refused even with a good CSRF token.
+          const origin = req.headers.origin;
+          if (origin !== undefined && origin !== "null" && origin !== base) {
+            return sendOAuthPage(res, 403, "Refused", `<h1>Refused</h1><p class="err">This form was sent from another site.</p>`);
+          }
+          const client = oauth.getClient(pending.clientId);
+          if (!client) {
+            pendingConsents.delete(csrf);
+            return sendOAuthPage(res, 400, "Unknown app", `<h1>Unknown app</h1><p class="err">This app was removed. Nothing was shared.</p>`);
+          }
+          const decision = form.get("decision");
+          if (decision === "deny") {
+            pendingConsents.delete(csrf);
+            return redirectBack(res, pending.redirectUri, { error: "access_denied", error_description: "the admin did not allow this app", state: pending.state });
+          }
+          if (decision !== "approve") throw new HttpError(400, "decision must be approve or deny");
+          try {
+            requireAdmin(req, form.get("admin_token") ?? "");
+          } catch (error) {
+            if (error instanceof HttpError && error.status === 401) return sendConsentPage(client.name, pending.redirectUri, csrf, 401, "That admin token was not accepted.");
+            if (error instanceof HttpError) return sendOAuthPage(res, error.status, "Not allowed", `<h1>Not allowed</h1><p class="err">${escapeHtml(error.message)}</p>`);
+            throw error;
+          }
+          pendingConsents.delete(csrf);
+          const code = oauth.createCode({ clientId: pending.clientId, redirectUri: pending.redirectUri, codeChallenge: pending.codeChallenge, codeChallengeMethod: "S256", resource: pending.resource });
+          activity?.note("admin", "", `OAuth app "${client.name}" was allowed to use the MCP door`, "info");
+          return redirectBack(res, pending.redirectUri, { code, state: pending.state });
+        }
+        res.setHeader("allow", "GET, POST");
+        throw new HttpError(405, "GET or POST only");
+      }
+
+      /** The consent page for one waiting request: who is asking, where it goes back to, Approve or Deny. */
+      function sendConsentPage(clientName: string, redirectUri: string, csrf: string, status: number, problem: string): void {
+        const target = new URL(redirectUri);
+        const inner = `<h1>Allow ${escapeHtml(clientName)}?</h1>
+<div class="box"><p><strong>${escapeHtml(clientName)}</strong> asks to use VorteX Axis through the MCP door. If you allow it, it may use every tool that is switched on.</p>
+<p class="muted">It goes back to: <strong>${escapeHtml(target.host)}</strong></p></div>
+${problem ? `<p class="err">${escapeHtml(problem)}</p>` : ""}
+<form method="post" action="/oauth/authorize">
+<input type="hidden" name="csrf" value="${escapeHtml(csrf)}">
+<p id="signed-in" class="muted" hidden>Signed in with the admin token kept in this browser.</p>
+<p id="token-row"><label for="admin_token">Admin token</label><br><input id="admin_token" name="admin_token" type="password" autocomplete="current-password"></p>
+<p><button class="go" type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny">Deny</button></p>
+</form>
+<script src="/oauth/consent.js"></script>`;
+        sendOAuthPage(res, status, `Allow ${clientName}?`, inner, target.origin);
       }
 
       if (method !== "POST" || !["/oauth/register", "/oauth/token", "/oauth/revoke"].includes(url.pathname)) {
@@ -884,14 +1025,32 @@ export function createHttpHandler(deps: HttpDeps) {
       if (url.pathname === "/oauth/revoke") {
         const token = param("token");
         if (!token) return sendOAuthError(res, 400, "invalid_request", "token is missing");
+        // A client with a secret must prove it (RFC 7009 2.1); a public client names itself.
+        const revoker = param("client_id");
+        if (revoker !== undefined) {
+          try {
+            const secret = param("client_secret");
+            oauth.authenticateClient(revoker, ...(secret ? [secret] : []));
+          } catch (error) {
+            if (error instanceof OAuthError) return sendOAuthError(res, 401, "invalid_client", error.message);
+            throw error;
+          }
+        }
         // Unknown or someone else's token: still 200, so nothing is learned from the answer (RFC 7009 2.2).
-        oauth.revoke(token, param("client_id"));
+        oauth.revoke(token, revoker);
         res.writeHead(200, { ...SECURITY_HEADERS, "cache-control": "no-store", "content-length": 0 });
         res.end();
         return;
       }
 
-      // POST /oauth/token
+      // POST /oauth/token. Wrong codes, refresh tokens and client secrets count toward the agent-token lockout.
+      const tokenAddress = addressOf(req);
+      try {
+        mcpLock.check(tokenAddress);
+      } catch (error) {
+        if (error instanceof HttpError) return sendOAuthError(res, 429, "temporarily_unavailable", error.message);
+        throw error;
+      }
       const grantType = param("grant_type");
       const clientId = param("client_id");
       if (!clientId) return sendOAuthError(res, 400, "invalid_request", "client_id is missing");
@@ -914,12 +1073,16 @@ export function createHttpHandler(deps: HttpDeps) {
         } else {
           return sendOAuthError(res, 400, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
         }
+        mcpLock.clear(tokenAddress);
         const text = JSON.stringify({ access_token: tokens.accessToken, token_type: tokens.tokenType, expires_in: tokens.expiresIn, refresh_token: tokens.refreshToken });
         res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "application/json", "content-length": Buffer.byteLength(text), "cache-control": "no-store", pragma: "no-cache" });
         res.end(text);
         return;
       } catch (error) {
-        if (error instanceof OAuthError) return sendOAuthError(res, oauthStatus(error), error.code, error.message);
+        if (error instanceof OAuthError) {
+          if (error.code === "invalid_grant" || error.code === "invalid_client") mcpLock.fail(tokenAddress);
+          return sendOAuthError(res, oauthStatus(error), error.code, error.message);
+        }
         throw error;
       }
     }
@@ -933,7 +1096,10 @@ export function createHttpHandler(deps: HttpDeps) {
       const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
       // An agent token an admin made, or (while OAuth is on) an access token from /oauth/token: either names the holder.
       const agent = deps.tools.authenticate(token);
-      const granted = !agent && config.oauthEnabled ? oauth.verifyAccess(token) : null;
+      const verified = !agent && config.oauthEnabled ? oauth.verifyAccess(token) : null;
+      // An OAuth token works only under the address it was granted for (its resource), not under another name.
+      const mcpBase = baseUrlOf(req);
+      const granted = verified && (verified.resource === null || [`${mcpBase}/mcp`, mcpBase, `${mcpBase}/`].includes(verified.resource)) ? verified : null;
       const holder = agent ? { name: agent.name } : granted ? { name: granted.clientName } : undefined;
       if (!holder) {
         if (token) mcpLock.fail(address);

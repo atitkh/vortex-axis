@@ -132,7 +132,7 @@ export class OAuth {
   }
 
   /** The client, if the id is known and the secret (when it has one) is right. */
-  private authenticateClient(clientId: string, clientSecret?: string): OAuthClientRecord {
+  authenticateClient(clientId: string, clientSecret?: string): OAuthClientRecord {
     const c = this.store.getOAuthClient(clientId);
     if (!c) throw new OAuthError("invalid_client", "unknown client");
     if (c.secretHash !== null) {

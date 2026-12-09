@@ -44,6 +44,7 @@ import { fitToJpeg } from "./fit.js";
 import { Shows, type SourceDeps } from "./show.js";
 import { PushService } from "./push.js";
 import { canTap, Hub, type Session } from "./hub.js";
+import { OAuth } from "./oauth.js";
 import { Store } from "./store.js";
 import { isSilent, type Services } from "./turns.js";
 import { applyRuntimeConfig, loadRuntimeConfig } from "./upstream.js";
@@ -574,9 +575,13 @@ export async function startApp(config: Config, options: StartOptions = {}): Prom
     watchGateway();
   };
 
+  // OAuth for the MCP door; expired codes and tokens are purged on the timer below.
+  const oauth = new OAuth(store);
+
   // Words kept in memory for the admin page are deleted when their time is up, not only hidden.
   const forgetTimer = setInterval(() => {
     live.forgetOldWords();
+    oauth.purge();
     hub.forgetScreens();
     delivery.prune();
   }, 60_000);
@@ -600,7 +605,7 @@ export async function startApp(config: Config, options: StartOptions = {}): Prom
   }
 
   const server = createServer(
-    createHttpHandler({ shows, pictureSource, desktopApp, questApp, rollouts, devices, desktops, mediaStore, liveActivities, voices, attachment, selfCheck, talk, config, store, hub, gateway, activity, live, homeAssistant: () => homeAssistant, applyHubSettings, backup, tools, hooks, invoke, progress, timers, reminders, wakeWords, wakeWordSync, push, delivery, services, reloadServices, version: AXIS_VERSION, commit: AXIS_COMMIT, startedAt }),
+    createHttpHandler({ oauth, shows, pictureSource, desktopApp, questApp, rollouts, devices, desktops, mediaStore, liveActivities, voices, attachment, selfCheck, talk, config, store, hub, gateway, activity, live, homeAssistant: () => homeAssistant, applyHubSettings, backup, tools, hooks, invoke, progress, timers, reminders, wakeWords, wakeWordSync, push, delivery, services, reloadServices, version: AXIS_VERSION, commit: AXIS_COMMIT, startedAt }),
   );
   const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 

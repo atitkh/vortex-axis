@@ -87,7 +87,7 @@ describe("OAuth switched on", () => {
     const pr = await get("/.well-known/oauth-protected-resource");
     expect(pr.body).toMatchObject({ resource: `${ctx.base}/mcp`, authorization_servers: [ctx.base] });
     expect((await get("/.well-known/oauth-protected-resource/mcp")).body.resource).toBe(`${ctx.base}/mcp`);
-    expect((await get("/oauth/authorize")).status).toBe(501);
+    expect((await fetch(`${ctx.base}/oauth/authorize`)).status).toBe(400);
   });
 
   it("registers public clients and refuses bad metadata with the standard error body", async () => {
