@@ -85,6 +85,8 @@ export interface Config {
   liveActivities: boolean;
   /** Whether agents may reach the MCP door under a public name. Off: it answers on the local network only, like the admin page. */
   mcpPublic: boolean;
+  /** Whether harnesses may sign in to the MCP door with OAuth, as well as with an agent token. */
+  oauthEnabled: boolean;
   /** Whether progress cards of the OpenClaw gateway's sessions are shown as tasks with no tool call. */
   mirrorCards: boolean;
   /** Whether questions OpenClaw agents ask are put to the person on a device. */
@@ -206,6 +208,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     handoverMs: integer("AXIS_HANDOVER_MS", env.AXIS_HANDOVER_MS, 45 * 1000),
     liveActivities: env.AXIS_LIVE_ACTIVITIES === "1" || env.AXIS_LIVE_ACTIVITIES === "true",
     mcpPublic: env.AXIS_MCP_PUBLIC === "1" || env.AXIS_MCP_PUBLIC === "true",
+    oauthEnabled: env.AXIS_OAUTH_ENABLED === "1" || env.AXIS_OAUTH_ENABLED === "true",
     mirrorCards: env.AXIS_MIRROR_CARDS !== "0" && env.AXIS_MIRROR_CARDS !== "false",
     mirrorQuestions: env.AXIS_MIRROR_QUESTIONS !== "0" && env.AXIS_MIRROR_QUESTIONS !== "false",
     mirrorApprovals: env.AXIS_MIRROR_APPROVALS === "1" || env.AXIS_MIRROR_APPROVALS === "true",

@@ -23,6 +23,8 @@ export interface HubSettings {
   liveActivities: boolean;
   /** Whether the MCP door answers under a public name too. */
   mcpPublic: boolean;
+  /** Whether the MCP door also takes OAuth access tokens, and the OAuth routes exist. */
+  oauthEnabled: boolean;
   /** Whether the OpenClaw gateway's progress cards are shown as tasks. */
   mirrorCards: boolean;
   /** Whether its agents' questions, and the approvals they wait on, are put to the person on a device. */
@@ -67,6 +69,7 @@ function fromConfig(config: Config): HubSettings {
     backupKeepDays: config.backupKeepDays,
     liveActivities: config.liveActivities,
     mcpPublic: config.mcpPublic,
+    oauthEnabled: config.oauthEnabled,
     mirrorCards: config.mirrorCards,
     mirrorQuestions: config.mirrorQuestions,
     mirrorApprovals: config.mirrorApprovals,
@@ -112,6 +115,7 @@ function intoConfig(config: Config, settings: HubSettings): void {
   config.backupKeepDays = settings.backupKeepDays;
   config.liveActivities = settings.liveActivities;
   config.mcpPublic = settings.mcpPublic;
+  config.oauthEnabled = settings.oauthEnabled ?? false;
   config.mirrorCards = settings.mirrorCards;
   config.mirrorQuestions = settings.mirrorQuestions;
   config.mirrorApprovals = settings.mirrorApprovals;
@@ -203,6 +207,10 @@ export function saveHubSettings(store: Store, config: Config, input: unknown, re
   if (body.mcpPublic !== undefined) {
     if (typeof body.mcpPublic !== "boolean") throw new Error("mcpPublic must be true or false");
     patch.mcpPublic = body.mcpPublic;
+  }
+  if (body.oauthEnabled !== undefined) {
+    if (typeof body.oauthEnabled !== "boolean") throw new Error("oauthEnabled must be true or false");
+    patch.oauthEnabled = body.oauthEnabled;
   }
   if (body.mirrorCards !== undefined) {
     if (typeof body.mirrorCards !== "boolean") throw new Error("mirrorCards must be true or false");

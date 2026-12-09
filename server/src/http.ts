@@ -25,6 +25,7 @@ import { createMcpHandler } from "./mcp.js";
 import { HOOK_ID, HookInputError, hasCredential, verify as verifyHook, type HookSourceInput, type HookSourcePatch, type HookSources } from "./hooks.js";
 import { ADMIN_FAILURES, ADMIN_LOCK_MS, Lockout } from "./lockout.js";
 import type { ToolAccess } from "./tools.js";
+import { OAuth, OAuthError } from "./oauth.js";
 import { DESKTOP_TYPE, MACOS_DESKTOP_TYPE, type DesktopApp } from "./desktopapp.js";
 import { QUEST_TYPE, type QuestApp } from "./questapp.js";
 import type { Desktops } from "./desktop.js";
@@ -84,6 +85,18 @@ async function readJson(req: IncomingMessage, maxBytes = MAX_BODY_BYTES): Promis
   } catch {
     throw new HttpError(400, "request body is not valid JSON");
   }
+}
+
+/** An OAuth error body (RFC 6749 5.2), never cached. */
+function sendOAuthError(res: ServerResponse, status: number, error: string, description: string): void {
+  const text = JSON.stringify({ error, error_description: description });
+  res.writeHead(status, { ...SECURITY_HEADERS, "content-type": "application/json", "content-length": Buffer.byteLength(text), "cache-control": "no-store", pragma: "no-cache" });
+  res.end(text);
+}
+
+/** The status an OAuthError is sent with: a client that failed to authenticate gets 401, the rest 400. */
+function oauthStatus(error: OAuthError): number {
+  return error.code === "invalid_client" ? 401 : error.code === "temporarily_unavailable" ? 503 : 400;
 }
 
 async function readBytes(req: IncomingMessage, limit: number): Promise<Buffer> {
@@ -193,6 +206,8 @@ export interface HttpDeps {
   liveActivities?: LiveActivities;
   /** Which tools agents have and which agents hold a token, and the function that carries a tool call out. */
   tools?: ToolAccess;
+  /** OAuth for the MCP door (only used while the `oauthEnabled` setting is on). Made from the store when not given. */
+  oauth?: OAuth;
   invoke?: InvokeHandler;
   /** Webhook sources: the door at /v1/hook/<source>. */
   hooks?: HookSources;
@@ -269,15 +284,35 @@ export function createHttpHandler(deps: HttpDeps) {
     return forwarded.at(-1) ?? peer;
   }
 
-  /** True when the request came in under a public name, where only the client side is served. */
-  function isPublic(req: IncomingMessage): boolean {
-    if (!config.publicHosts.length) return false;
+  /** The public name the request came in under, if any. */
+  function publicNameOf(req: IncomingMessage): string | undefined {
+    if (!config.publicHosts.length) return undefined;
     const names = [req.headers.host, req.headers["x-forwarded-host"]]
       .flatMap((value) => String(value ?? "").split(","))
       .map((value) => value.trim().toLowerCase().replace(/:\d+$/, ""))
       .filter(Boolean);
-    return names.some((name) => config.publicHosts.includes(name));
+    return names.find((name) => config.publicHosts.includes(name));
   }
+
+  /** True when the request came in under a public name, where only the client side is served. */
+  function isPublic(req: IncomingMessage): boolean {
+    return publicNameOf(req) !== undefined;
+  }
+
+  /** The address Axis is reached at for this request: https://<public name> under a public name, else the Host it was asked by. */
+  function baseUrlOf(req: IncomingMessage): string {
+    const name = publicNameOf(req);
+    if (name) return `https://${name}`;
+    const peer = (req.socket.remoteAddress ?? "").replace(/^::ffff:/, "");
+    const forwardedProto = config.trustedProxies.includes(peer) ? String(req.headers["x-forwarded-proto"] ?? "").split(",")[0]?.trim() : "";
+    const proto = forwardedProto === "https" ? "https" : "http";
+    return `${proto}://${String(req.headers.host ?? "localhost")}`;
+  }
+
+  const oauth = deps.oauth ?? new OAuth(store, now);
+  /** Dynamic registrations per address in the last hour. */
+  const registrations = new Map<string, number[]>();
+  const REGISTRATIONS_PER_HOUR = 10;
 
   const mcp = deps.tools && deps.invoke ? createMcpHandler({ tools: deps.tools, invoke: deps.invoke, version: deps.version ?? "" }) : undefined;
   /** Wrong agent tokens per address, shut out the same way wrong admin tokens are. */
@@ -739,6 +774,156 @@ export function createHttpHandler(deps: HttpDeps) {
       return;
     }
 
+    // OAuth for the MCP door (RFC 8414, 9728, 7591, 7009 and OAuth 2.1 with PKCE). None of it exists while the
+    // `oauthEnabled` setting is off, and under a public name only when the MCP door itself answers there.
+    const oauthPath =
+      url.pathname === "/.well-known/oauth-authorization-server" ||
+      url.pathname === "/.well-known/oauth-protected-resource" ||
+      url.pathname === "/.well-known/oauth-protected-resource/mcp" ||
+      url.pathname.startsWith("/oauth/");
+    if (oauthPath) {
+      if (!config.oauthEnabled || !mcp || (isPublic(req) && !config.mcpPublic)) throw new HttpError(404, "not found");
+      const base = baseUrlOf(req);
+      const resources = new Set([`${base}/mcp`, base, `${base}/`]);
+
+      if (url.pathname.startsWith("/.well-known/")) {
+        if (method !== "GET") throw new HttpError(405, "GET only");
+        if (url.pathname === "/.well-known/oauth-authorization-server") {
+          return sendJson(res, 200, {
+            issuer: base,
+            authorization_endpoint: `${base}/oauth/authorize`,
+            token_endpoint: `${base}/oauth/token`,
+            registration_endpoint: `${base}/oauth/register`,
+            revocation_endpoint: `${base}/oauth/revoke`,
+            response_types_supported: ["code"],
+            grant_types_supported: ["authorization_code", "refresh_token"],
+            code_challenge_methods_supported: ["S256"],
+            token_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+            revocation_endpoint_auth_methods_supported: ["none", "client_secret_post"],
+          });
+        }
+        return sendJson(res, 200, {
+          resource: `${base}/mcp`,
+          authorization_servers: [base],
+          bearer_methods_supported: ["header"],
+          resource_name: "VorteX Axis",
+        });
+      }
+
+      if (url.pathname === "/oauth/authorize") {
+        // TODO(OAuth batch 3): the consent page, approved by a signed-in admin only.
+        throw new HttpError(501, "authorization is not built yet");
+      }
+
+      if (method !== "POST" || !["/oauth/register", "/oauth/token", "/oauth/revoke"].includes(url.pathname)) {
+        if (["/oauth/register", "/oauth/token", "/oauth/revoke"].includes(url.pathname)) {
+          res.setHeader("allow", "POST");
+          throw new HttpError(405, "POST only");
+        }
+        throw new HttpError(404, "not found");
+      }
+
+      if (url.pathname === "/oauth/register") {
+        const address = addressOf(req);
+        const recent = (registrations.get(address) ?? []).filter((at) => now() - at < 3_600_000);
+        if (recent.length >= REGISTRATIONS_PER_HOUR) {
+          registrations.set(address, recent);
+          return sendOAuthError(res, 429, "temporarily_unavailable", "too many registrations from this address; try again later");
+        }
+        let body: unknown;
+        try {
+          body = await readJson(req);
+        } catch (error) {
+          if (error instanceof HttpError && error.status === 413) throw error;
+          return sendOAuthError(res, 400, "invalid_client_metadata", "the request body is not valid JSON");
+        }
+        if (!body || typeof body !== "object" || Array.isArray(body)) return sendOAuthError(res, 400, "invalid_client_metadata", "send the client metadata as a JSON object");
+        const meta = body as Record<string, unknown>;
+        const authMethod = meta.token_endpoint_auth_method ?? "none";
+        if (authMethod !== "none") return sendOAuthError(res, 400, "invalid_client_metadata", "only public clients (token_endpoint_auth_method none) may register themselves");
+        const grants = meta.grant_types ?? ["authorization_code", "refresh_token"];
+        if (!Array.isArray(grants) || grants.some((g) => g !== "authorization_code" && g !== "refresh_token")) {
+          return sendOAuthError(res, 400, "invalid_client_metadata", "grant_types may hold only authorization_code and refresh_token");
+        }
+        const responseTypes = meta.response_types ?? ["code"];
+        if (!Array.isArray(responseTypes) || responseTypes.some((t) => t !== "code")) return sendOAuthError(res, 400, "invalid_client_metadata", "response_types may hold only code");
+        if (!Array.isArray(meta.redirect_uris)) return sendOAuthError(res, 400, "invalid_redirect_uri", "redirect_uris must be a list");
+        const name = typeof meta.client_name === "string" && meta.client_name.trim() ? meta.client_name : "Unnamed client";
+        try {
+          const { clientId } = oauth.registerClient({ name, redirectUris: meta.redirect_uris as string[] });
+          recent.push(now());
+          registrations.set(address, recent);
+          const client = oauth.getClient(clientId)!;
+          activity?.note("admin", "", `OAuth client "${client.name}" registered itself`, "info");
+          res.setHeader("cache-control", "no-store");
+          return sendJson(res, 201, {
+            client_id: clientId,
+            client_id_issued_at: Math.floor(now() / 1000),
+            client_name: client.name,
+            redirect_uris: client.redirectUris,
+            token_endpoint_auth_method: "none",
+            grant_types: grants,
+            response_types: responseTypes,
+          });
+        } catch (error) {
+          if (error instanceof OAuthError) return sendOAuthError(res, oauthStatus(error), error.code, error.message);
+          throw error;
+        }
+      }
+
+      // The token and revocation endpoints take a form (application/x-www-form-urlencoded).
+      if (!/^application\/x-www-form-urlencoded\b/i.test(String(req.headers["content-type"] ?? ""))) {
+        return sendOAuthError(res, 400, "invalid_request", "send the parameters as application/x-www-form-urlencoded");
+      }
+      const form = new URLSearchParams((await readBytes(req, 16_384)).toString("utf8"));
+      for (const key of new Set(form.keys())) {
+        if (form.getAll(key).length > 1) return sendOAuthError(res, 400, "invalid_request", `${key} was given more than once`);
+      }
+      const param = (key: string) => form.get(key) ?? undefined;
+
+      if (url.pathname === "/oauth/revoke") {
+        const token = param("token");
+        if (!token) return sendOAuthError(res, 400, "invalid_request", "token is missing");
+        // Unknown or someone else's token: still 200, so nothing is learned from the answer (RFC 7009 2.2).
+        oauth.revoke(token, param("client_id"));
+        res.writeHead(200, { ...SECURITY_HEADERS, "cache-control": "no-store", "content-length": 0 });
+        res.end();
+        return;
+      }
+
+      // POST /oauth/token
+      const grantType = param("grant_type");
+      const clientId = param("client_id");
+      if (!clientId) return sendOAuthError(res, 400, "invalid_request", "client_id is missing");
+      const resource = param("resource");
+      if (resource !== undefined && !resources.has(resource)) return sendOAuthError(res, 400, "invalid_target", `resource must be ${base}/mcp`);
+      const secret = param("client_secret");
+      const clientSecret = secret ? { clientSecret: secret } : {};
+      try {
+        let tokens;
+        if (grantType === "authorization_code") {
+          const code = param("code");
+          const redirectUri = param("redirect_uri");
+          const codeVerifier = param("code_verifier");
+          if (!code || !redirectUri || !codeVerifier) return sendOAuthError(res, 400, "invalid_request", "code, redirect_uri and code_verifier are needed");
+          tokens = oauth.exchangeCode({ code, clientId, ...clientSecret, redirectUri, codeVerifier, resource: resource ?? null });
+        } else if (grantType === "refresh_token") {
+          const refreshToken = param("refresh_token");
+          if (!refreshToken) return sendOAuthError(res, 400, "invalid_request", "refresh_token is missing");
+          tokens = oauth.refresh({ refreshToken, clientId, ...clientSecret, resource: resource ?? null });
+        } else {
+          return sendOAuthError(res, 400, "unsupported_grant_type", "grant_type must be authorization_code or refresh_token");
+        }
+        const text = JSON.stringify({ access_token: tokens.accessToken, token_type: tokens.tokenType, expires_in: tokens.expiresIn, refresh_token: tokens.refreshToken });
+        res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "application/json", "content-length": Buffer.byteLength(text), "cache-control": "no-store", pragma: "no-cache" });
+        res.end(text);
+        return;
+      } catch (error) {
+        if (error instanceof OAuthError) return sendOAuthError(res, oauthStatus(error), error.code, error.message);
+        throw error;
+      }
+    }
+
     // The MCP door: an agent harness calling Axis's tools. One POST, one JSON-RPC message (or a batch), one JSON answer.
     if (url.pathname === "/mcp" && mcp && deps.tools) {
       // Under a public name it does not exist unless that was asked for, like the admin side.
@@ -746,10 +931,16 @@ export function createHttpHandler(deps: HttpDeps) {
       const address = addressOf(req);
       mcpLock.check(address);
       const token = /^Bearer (.+)$/.exec(req.headers.authorization ?? "")?.[1] ?? "";
-      const holder = deps.tools.authenticate(token);
+      // An agent token an admin made, or (while OAuth is on) an access token from /oauth/token: either names the holder.
+      const agent = deps.tools.authenticate(token);
+      const granted = !agent && config.oauthEnabled ? oauth.verifyAccess(token) : null;
+      const holder = agent ? { name: agent.name } : granted ? { name: granted.clientName } : undefined;
       if (!holder) {
         if (token) mcpLock.fail(address);
-        res.setHeader("www-authenticate", "Bearer");
+        res.setHeader(
+          "www-authenticate",
+          config.oauthEnabled ? `Bearer resource_metadata="${baseUrlOf(req)}/.well-known/oauth-protected-resource"` : "Bearer",
+        );
         throw new HttpError(401, "missing or wrong agent token: make one on the VorteX Axis admin page and send it as a Bearer token");
       }
       mcpLock.clear(address);
