@@ -169,13 +169,60 @@ describe("OAuth authorize and consent", () => {
     expect(new URL(ok.location!).searchParams.get("code")).toBeTruthy();
   });
 
-  it("is not offered under a public name", async () => {
+  it("approves under a public name while mcpPublic and OAuth are on, with the same checks", async () => {
     await enable({ publicHosts: "axis.example.org", mcpPublic: true });
     const clientId = await register();
     const outside = { "x-forwarded-host": "axis.example.org" };
-    const page = await open(authorizeUrl(clientId, {}, ctx.base).replace(encodeURIComponent(`${ctx.base}/mcp`), encodeURIComponent("https://axis.example.org/mcp")), outside);
-    expect(page.res.status).toBe(403);
-    expect(page.csrf).toBeUndefined();
+    const publicUrl = authorizeUrl(clientId, { resource: "https://axis.example.org/mcp" });
+    const page = await open(publicUrl, outside);
+    expect(page.res.status).toBe(200);
+    expect(page.csrf).toBeTruthy();
+    // No token, a wrong token, and a form from another site (including the local address) are refused.
+    expect((await decide({ csrf: page.csrf!, decision: "approve" }, outside)).res.status).toBe(401);
+    expect((await decide({ csrf: page.csrf!, decision: "approve", admin_token: "wrong-token" }, outside)).res.status).toBe(401);
+    expect((await decide({ csrf: page.csrf!, decision: "approve", admin_token: ADMIN_TOKEN }, { ...outside, origin: ctx.base })).res.status).toBe(403);
+    expect((await decide({ csrf: "made-up", decision: "approve", admin_token: ADMIN_TOKEN }, outside)).res.status).toBe(400);
+    const ok = await decide({ csrf: page.csrf!, decision: "approve", admin_token: ADMIN_TOKEN }, { ...outside, origin: "https://axis.example.org" });
+    expect(ok.res.status).toBe(302);
+    const code = new URL(ok.location!).searchParams.get("code")!;
+    const tokens = await postForm("/oauth/token", { grant_type: "authorization_code", code, client_id: clientId, redirect_uri: REDIRECT, code_verifier: VERIFIER });
+    expect(tokens.status).toBe(200);
+    // Bound to the public name it was granted under.
+    expect(await ping(tokens.body.access_token, ctx.base, outside)).toBe(200);
+    expect(await ping(tokens.body.access_token)).toBe(401);
+  });
+
+  it("is not offered under a public name while mcpPublic or OAuth is off", async () => {
+    const outside = { "x-forwarded-host": "axis.example.org" };
+    const combos: [boolean, boolean][] = [
+      [false, true],
+      [true, false],
+      [false, false],
+    ];
+    for (const [mcpPublic, oauthEnabled] of combos) {
+      await enable({ publicHosts: "axis.example.org", mcpPublic: true });
+      const clientId = await register();
+      expect((await admin("PATCH", "/admin/integrations", { mcpPublic, oauthEnabled })).status).toBe(200);
+      const page = await open(authorizeUrl(clientId, { resource: "https://axis.example.org/mcp" }), outside);
+      expect([403, 404]).toContain(page.res.status);
+      expect(page.csrf).toBeUndefined();
+      expect((await decide({ csrf: "x", decision: "approve", admin_token: ADMIN_TOKEN }, outside)).res.status).not.toBe(302);
+      // The local network still works while OAuth is on.
+      if (oauthEnabled) expect((await open(authorizeUrl(clientId))).res.status).toBe(200);
+    }
+  });
+
+  it("counts wrong admin tokens under a public name toward the admin lockout", async () => {
+    await enable({ publicHosts: "axis.example.org", mcpPublic: true });
+    const clientId = await register();
+    const outside = { "x-forwarded-host": "axis.example.org" };
+    const page = await open(authorizeUrl(clientId, { resource: "https://axis.example.org/mcp" }), outside);
+    for (let i = 0; i < 10; i++) {
+      expect((await decide({ csrf: page.csrf!, decision: "approve", admin_token: `wrong-${i}` }, outside)).res.status).toBe(401);
+    }
+    expect((await decide({ csrf: page.csrf!, decision: "approve", admin_token: ADMIN_TOKEN }, outside)).res.status).toBe(429);
+    // The same address is shut out of the admin API too.
+    expect((await admin("GET", "/admin/oauth")).status).toBe(429);
   });
 
   it("takes an OAuth token only under the address it was granted for", async () => {
@@ -187,6 +234,83 @@ describe("OAuth authorize and consent", () => {
     expect(await ping(tokens.body.access_token)).toBe(200);
     expect(await ping(tokens.body.access_token, `http://localhost:${ctx.app.port}`)).toBe(401);
     expect(await ping(tokens.body.access_token, ctx.base, { "x-forwarded-host": "axis.example.org" })).toBe(401);
+  });
+});
+
+describe("OAuth admin API", () => {
+  it("lists clients with source, uris and live token counts, never secrets", async () => {
+    await enable();
+    const dynamicId = await register("Dynamic app");
+    const { back } = await approve(dynamicId);
+    const tokens = await postForm("/oauth/token", { grant_type: "authorization_code", code: back.searchParams.get("code")!, client_id: dynamicId, redirect_uri: REDIRECT, code_verifier: VERIFIER });
+    expect(tokens.status).toBe(200);
+    const made = await admin("POST", "/admin/oauth/clients", { name: "Server app", redirect_uris: ["https://app.example.com/cb"], confidential: true });
+    expect(made.status).toBe(201);
+    expect(made.body.client_id).toMatch(/^oc_/);
+    expect(made.body.client_secret).toBeTruthy();
+    expect(made.body.confidential).toBe(true);
+
+    const list = await admin("GET", "/admin/oauth");
+    expect(list.status).toBe(200);
+    expect(list.body.enabled).toBe(true);
+    const text = JSON.stringify(list.body);
+    expect(text).not.toContain(made.body.client_secret);
+    expect(text).not.toMatch(/secretHash|secret_hash|client_secret/);
+    const dyn = list.body.clients.find((c: { id: string }) => c.id === dynamicId);
+    expect(dyn).toMatchObject({ name: "Dynamic app", source: "dynamic", redirectUris: [REDIRECT], confidential: false, activeTokens: 1 });
+    expect(dyn).toHaveProperty("lastUsedAt");
+    const srv = list.body.clients.find((c: { id: string }) => c.id === made.body.client_id);
+    expect(srv).toMatchObject({ name: "Server app", source: "admin", redirectUris: ["https://app.example.com/cb"], confidential: true, activeTokens: 0 });
+  });
+
+  it("makes a public client without a secret and refuses bad input", async () => {
+    const made = await admin("POST", "/admin/oauth/clients", { name: "Desktop", redirect_uris: [REDIRECT] });
+    expect(made.status).toBe(201);
+    expect(made.body.client_secret).toBeUndefined();
+    expect(made.body.confidential).toBe(false);
+    expect((await admin("POST", "/admin/oauth/clients", { redirect_uris: [REDIRECT] })).status).toBe(400);
+    expect((await admin("POST", "/admin/oauth/clients", { name: "x", redirect_uris: ["http://evil.example.com/cb"] })).status).toBe(400);
+    expect((await admin("POST", "/admin/oauth/clients", { name: "x", redirect_uris: "nope" })).status).toBe(400);
+    expect((await admin("POST", "/admin/oauth/clients", { name: "x", redirect_uris: [REDIRECT], confidential: "yes" })).status).toBe(400);
+  });
+
+  it("revokes a client's tokens, then removes the client", async () => {
+    await enable();
+    const clientId = await register();
+    const { back } = await approve(clientId);
+    const tokens = await postForm("/oauth/token", { grant_type: "authorization_code", code: back.searchParams.get("code")!, client_id: clientId, redirect_uri: REDIRECT, code_verifier: VERIFIER });
+    expect(await ping(tokens.body.access_token)).toBe(200);
+
+    const revoked = await admin("POST", `/admin/oauth/clients/${clientId}/revoke-tokens`);
+    expect(revoked.status).toBe(200);
+    expect(revoked.body.revoked).toBe(1);
+    expect(await ping(tokens.body.access_token)).toBe(401);
+    const refreshed = await postForm("/oauth/token", { grant_type: "refresh_token", refresh_token: tokens.body.refresh_token, client_id: clientId });
+    expect(refreshed.status).toBe(400);
+    // The client stays and can be approved again.
+    const again = await approve(clientId);
+    const fresh = await postForm("/oauth/token", { grant_type: "authorization_code", code: again.back.searchParams.get("code")!, client_id: clientId, redirect_uri: REDIRECT, code_verifier: VERIFIER });
+    expect(await ping(fresh.body.access_token)).toBe(200);
+
+    const removed = await admin("DELETE", `/admin/oauth/clients/${clientId}`);
+    expect(removed.status).toBe(200);
+    expect(await ping(fresh.body.access_token)).toBe(401);
+    expect((await admin("GET", "/admin/oauth")).body.clients).toHaveLength(0);
+    expect((await admin("DELETE", `/admin/oauth/clients/${clientId}`)).status).toBe(404);
+    expect((await admin("POST", `/admin/oauth/clients/${clientId}/revoke-tokens`)).status).toBe(404);
+  });
+
+  it("needs the admin token and is not served under a public name", async () => {
+    await enable({ publicHosts: "axis.example.org", mcpPublic: true });
+    expect((await admin("GET", "/admin/oauth", undefined, "")).status).toBe(401);
+    const outside = await fetch(`${ctx.base}/admin/oauth`, { headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "x-forwarded-host": "axis.example.org" } });
+    expect(outside.status).toBe(404);
+    const make = await fetch(`${ctx.base}/admin/oauth/clients`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${ADMIN_TOKEN}`, "content-type": "application/json", "x-forwarded-host": "axis.example.org" },
+      body: JSON.stringify({ name: "x", redirect_uris: [REDIRECT] }),
+    });
+    expect(make.status).toBe(404);
   });
 });
 

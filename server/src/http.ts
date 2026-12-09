@@ -865,7 +865,9 @@ export function createHttpHandler(deps: HttpDeps) {
       }
 
       if (url.pathname === "/oauth/authorize") {
-        // Approving is admin work, and the admin side does not exist under a public name.
+        // Approving is admin work. Under a public name it is allowed only while the MCP door and OAuth both answer
+        // there; the admin token, CSRF, Origin and lockout checks are the same as on the local network.
+        const approvalClosed = () => isPublic(req) && !(config.mcpPublic && config.oauthEnabled);
         const localOnly = () =>
           sendOAuthPage(res, 403, "Approve on the local network", `<h1>Approve on the local network</h1><p>An app can only be allowed in from the local network, where the VorteX Axis admin page is. Open this link there.</p>`);
         if (method === "GET") {
@@ -887,7 +889,7 @@ export function createHttpHandler(deps: HttpDeps) {
           if (q.get("code_challenge_method") !== "S256") return fail("invalid_request", "code_challenge_method must be S256");
           const askedResource = q.get("resource") ?? undefined;
           if (askedResource !== undefined && !resources.has(askedResource)) return fail("invalid_target", `resource must be ${base}/mcp`);
-          if (isPublic(req)) return localOnly();
+          if (approvalClosed()) return localOnly();
           // The grant is bound to this address, so a token made here is not taken under another name.
           const resource = askedResource ?? `${base}/mcp`;
           const at = now();
@@ -898,7 +900,7 @@ export function createHttpHandler(deps: HttpDeps) {
           return sendConsentPage(client.name, redirectUri, csrf, 200, "");
         }
         if (method === "POST") {
-          if (isPublic(req)) return localOnly();
+          if (approvalClosed()) return localOnly();
           if (!/^application\/x-www-form-urlencoded\b/i.test(String(req.headers["content-type"] ?? ""))) throw new HttpError(400, "send the form as application/x-www-form-urlencoded");
           const form = new URLSearchParams((await readBytes(req, 8_192)).toString("utf8"));
           const csrf = form.get("csrf") ?? "";
@@ -1738,6 +1740,61 @@ ${problem ? `<p class="err">${escapeHtml(problem)}</p>` : ""}
           stop();
         });
         return;
+      }
+      // OAuth apps for the MCP door. A client secret is shown once, when made, and never listed.
+      if (parts[1] === "oauth") {
+        if (method === "GET" && parts.length === 2) {
+          const counts = oauth.activeTokenCounts();
+          const clients = oauth.listClients().map((c) => ({
+            id: c.id,
+            name: c.name,
+            source: c.source,
+            redirectUris: c.redirectUris,
+            confidential: c.hasSecret,
+            createdAt: c.createdAt,
+            lastUsedAt: c.lastUsedAt,
+            activeTokens: counts.get(c.id) ?? 0,
+          }));
+          return sendJson(res, 200, { enabled: config.oauthEnabled, clients });
+        }
+        if (method === "POST" && parts.length === 3 && parts[2] === "clients") {
+          const body = (await readJson(req)) as { name?: unknown; redirect_uris?: unknown; redirectUris?: unknown; confidential?: unknown } | null;
+          const uris = body?.redirect_uris ?? body?.redirectUris;
+          if (!body || typeof body.name !== "string") throw new HttpError(400, "name is needed");
+          if (!Array.isArray(uris) || !uris.every((u) => typeof u === "string")) throw new HttpError(400, "redirect_uris must be a list of addresses");
+          if (body.confidential !== undefined && typeof body.confidential !== "boolean") throw new HttpError(400, "confidential must be true or false");
+          let made: { clientId: string; clientSecret?: string };
+          try {
+            made = oauth.registerClient({ name: body.name, redirectUris: uris as string[], source: "admin", withSecret: body.confidential === true });
+          } catch (error) {
+            if (error instanceof OAuthError) throw new HttpError(400, error.message);
+            throw error;
+          }
+          const client = oauth.getClient(made.clientId)!;
+          activity?.note("admin", "", `OAuth app "${client.name}" was added`, "info");
+          return sendJson(res, 201, {
+            client_id: made.clientId,
+            name: client.name,
+            redirect_uris: client.redirectUris,
+            confidential: client.hasSecret,
+            ...(made.clientSecret ? { client_secret: made.clientSecret } : {}),
+          });
+        }
+        if (parts.length >= 4 && parts[2] === "clients") {
+          const client = oauth.getClient(parts[3]!);
+          if (!client) throw new HttpError(404, "no such OAuth app");
+          if (method === "DELETE" && parts.length === 4) {
+            oauth.revokeClient(client.id);
+            activity?.note("admin", "", `OAuth app "${client.name}" was removed with its tokens`, "info");
+            return sendJson(res, 200, { removed: client.id });
+          }
+          if (method === "POST" && parts.length === 5 && parts[4] === "revoke-tokens") {
+            const revoked = oauth.revokeClientTokens(client.id);
+            activity?.note("admin", "", `Tokens of OAuth app "${client.name}" were revoked`, "info");
+            return sendJson(res, 200, { revoked });
+          }
+        }
+        throw new HttpError(404, "not found");
       }
       // The inbox: every notification, for reading and clearing.
       if (parts[1] === "notifications" && parts.length <= 3) {

@@ -1647,6 +1647,20 @@ export class Store {
     this.db.prepare("UPDATE oauth_tokens SET revoked = 1 WHERE id = ?").run(id);
   }
 
+  /** Tokens per client that can still be used or refreshed, by client id. */
+  activeOAuthTokenCounts(): Map<string, number> {
+    const rows = this.db
+      .prepare("SELECT client_id, count(*) AS n FROM oauth_tokens WHERE revoked = 0 AND refresh_expires_at > ? GROUP BY client_id")
+      .all(this.now()) as { client_id: string; n: number }[];
+    return new Map(rows.map((r) => [r.client_id, Number(r.n)]));
+  }
+
+  /** Revokes every token of a client and drops its unused codes. Returns how many tokens were live. */
+  revokeOAuthClientTokens(clientId: string): number {
+    this.db.prepare("DELETE FROM oauth_codes WHERE client_id = ? AND used_at IS NULL").run(clientId);
+    return Number(this.db.prepare("UPDATE oauth_tokens SET revoked = 1 WHERE client_id = ? AND revoked = 0").run(clientId).changes);
+  }
+
   revokeOAuthFamily(familyId: string): number {
     return Number(this.db.prepare("UPDATE oauth_tokens SET revoked = 1 WHERE family_id = ? AND revoked = 0").run(familyId).changes);
   }

@@ -126,6 +126,16 @@ export class OAuth {
     return this.store.listOAuthClients();
   }
 
+  /** Live tokens per client id (not revoked, refresh not expired). */
+  activeTokenCounts(): Map<string, number> {
+    return this.store.activeOAuthTokenCounts();
+  }
+
+  /** Revokes every token of a client (and its unused codes); the client stays. */
+  revokeClientTokens(clientId: string): number {
+    return this.store.revokeOAuthClientTokens(clientId);
+  }
+
   /** Removes a client with all its codes and tokens. */
   revokeClient(clientId: string): boolean {
     return this.store.removeOAuthClient(clientId);
