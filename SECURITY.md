@@ -16,6 +16,8 @@ Report a problem privately rather than in a public issue: on GitHub, the reposit
 
 Axis can be reached from outside through a tunnel or reverse proxy. List those names in `AXIS_PUBLIC_HOSTS`: under them `/admin` (and the `/admin-next` redirect), the admin API, the Home Assistant blueprint and (unless `AXIS_MCP_PUBLIC` is set) `/mcp` answer 404, so only devices see Axis from outside. Set `AXIS_TRUSTED_PROXIES` to the proxy's address so the lockouts count the real caller and not the proxy.
 
+**OAuth for `/mcp`.** Axis can act as its own OAuth authorization server so a harness such as Claude.ai or ChatGPT can connect to `/mcp`. It is off by default (`oauthEnabled` setting or `AXIS_OAUTH_ENABLED`). Only PKCE with S256 is accepted. Access tokens last 1 hour; refresh tokens last 30 days and rotate on use; both are stored hashed. Consent needs the admin token, and a token is bound to the host it was issued for. Under a public name, approval works only when both `mcpPublic` and `oauthEnabled` are on. Failed attempts count toward the same lockouts as agent tokens. The admin API for managing grants answers only locally.
+
 Two things to get right:
 - The proxy must pass the public name as the `Host` header (most do). A proxy that rewrites it to `localhost` makes every outside request look local, and the admin side answers it (it still needs the token).
 - Axis itself speaks plain HTTP. Encryption is the proxy's job. Over plain HTTP on a local network, anyone on that network can read what devices say and send.

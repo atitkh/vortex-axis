@@ -4,7 +4,7 @@ What changed in VorteX Axis, newest first. One number covers the server and its 
 
 Numbers go `0.middle.last`: the middle one for a batch of new things, the last for fixes. Before 0.14.0 everything called itself 0.1.0; the entries below that are written back from the history.
 
-## Unreleased: OAuth for the MCP door
+## Axis 0.81.0 (2026-12-08): OAuth for the MCP door
 
 - `/mcp` accepts an OAuth access token as well as an agent token; both give the same holder ("MCP: <client name>") with the same lockout. Axis is its own authorization server: discovery at `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, `POST /oauth/register` (dynamic clients), `/oauth/authorize` (consent), `/oauth/token`, `/oauth/revoke`; a 401 from `/mcp` carries `WWW-Authenticate: Bearer resource_metadata=...`.
 - PKCE S256 only; codes are single use. Access tokens last 1 h, refresh tokens 30 days and rotate on use; both are stored hashed. Tokens are bound to the host they were asked for.
