@@ -253,6 +253,41 @@ const MIGRATIONS: string[] = [
     created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
     last_seen_at INTEGER, last_status TEXT
   );
+  `,  // OAuth for the MCP door: registered apps, one-time codes, and the tokens they were given. Hashes only.
+  `
+  CREATE TABLE oauth_clients (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    redirect_uris TEXT NOT NULL,
+    secret_hash TEXT,
+    source TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    last_used_at INTEGER
+  );
+  CREATE TABLE oauth_codes (
+    code_hash TEXT PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    redirect_uri TEXT NOT NULL,
+    challenge TEXT NOT NULL,
+    resource TEXT,
+    expires_at INTEGER NOT NULL,
+    used_at INTEGER,
+    family_id TEXT
+  );
+  CREATE TABLE oauth_tokens (
+    id INTEGER PRIMARY KEY,
+    client_id TEXT NOT NULL REFERENCES oauth_clients (id) ON DELETE CASCADE,
+    family_id TEXT NOT NULL,
+    access_hash TEXT NOT NULL UNIQUE,
+    refresh_hash TEXT NOT NULL UNIQUE,
+    resource TEXT,
+    access_expires_at INTEGER NOT NULL,
+    refresh_expires_at INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    refresh_used_at INTEGER,
+    revoked INTEGER NOT NULL DEFAULT 0
+  );
+  CREATE INDEX oauth_tokens_family ON oauth_tokens (family_id);
   `,
 ];
 
@@ -474,6 +509,41 @@ export interface TurnRecord {
   speaker?: string | undefined;
   /** The agent went on too long, so the device stopped waiting and the run was followed in the background. */
   handedOver?: boolean | undefined;
+}
+
+/** An app registered for OAuth on the MCP door. Its secret, if any, is kept only as a hash. */
+export interface OAuthClientRecord {
+  id: string;
+  name: string;
+  redirectUris: string[];
+  hasSecret: boolean;
+  source: "dynamic" | "admin";
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
+/** A one-time authorization code, by its hash. */
+export interface OAuthCodeRecord {
+  clientId: string;
+  redirectUri: string;
+  challenge: string;
+  resource: string | null;
+  expiresAt: number;
+  usedAt: number | null;
+  familyId: string | null;
+}
+
+/** An access and refresh token pair given to an OAuth app. */
+export interface OAuthTokenRecord {
+  id: number;
+  clientId: string;
+  familyId: string;
+  resource: string | null;
+  accessExpiresAt: number;
+  refreshExpiresAt: number;
+  createdAt: number;
+  refreshUsedAt: number | null;
+  revoked: boolean;
 }
 
 /** A token an agent holds for the MCP door. The token itself is never kept. */
@@ -1497,6 +1567,97 @@ export class Store {
     return row ? toRecord(row) : undefined;
   }
 
+  // --- OAuth -------------------------------------------------------------------
+
+  addOAuthClient(c: { id: string; name: string; redirectUris: string[]; secretHash: string | null; source: "dynamic" | "admin" }): void {
+    this.db
+      .prepare("INSERT INTO oauth_clients (id, name, redirect_uris, secret_hash, source, created_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(c.id, c.name, JSON.stringify(c.redirectUris), c.secretHash, c.source, this.now());
+  }
+
+  /** The client and its secret hash (null for a public client). */
+  getOAuthClient(id: string): (OAuthClientRecord & { secretHash: string | null }) | undefined {
+    const r = this.db.prepare("SELECT * FROM oauth_clients WHERE id = ?").get(id) as OAuthClientRow | undefined;
+    return r ? { ...toOAuthClient(r), secretHash: r.secret_hash } : undefined;
+  }
+
+  listOAuthClients(): OAuthClientRecord[] {
+    return (this.db.prepare("SELECT * FROM oauth_clients ORDER BY created_at, id").all() as unknown as OAuthClientRow[]).map(toOAuthClient);
+  }
+
+  countOAuthClients(source: "dynamic" | "admin"): number {
+    return (this.db.prepare("SELECT count(*) AS n FROM oauth_clients WHERE source = ?").get(source) as { n: number }).n;
+  }
+
+  touchOAuthClient(id: string): void {
+    this.db.prepare("UPDATE oauth_clients SET last_used_at = ? WHERE id = ?").run(this.now(), id);
+  }
+
+  /** Removes the client; its codes and tokens go with it. */
+  removeOAuthClient(id: string): boolean {
+    return Number(this.db.prepare("DELETE FROM oauth_clients WHERE id = ?").run(id).changes) === 1;
+  }
+
+  addOAuthCode(codeHash: string, c: { clientId: string; redirectUri: string; challenge: string; resource: string | null; expiresAt: number }): void {
+    this.db
+      .prepare("INSERT INTO oauth_codes (code_hash, client_id, redirect_uri, challenge, resource, expires_at) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(codeHash, c.clientId, c.redirectUri, c.challenge, c.resource, c.expiresAt);
+  }
+
+  /** Marks the code used and returns it as it was before, so a second use can be told apart. */
+  takeOAuthCode(codeHash: string): OAuthCodeRecord | undefined {
+    const r = this.db.prepare("SELECT * FROM oauth_codes WHERE code_hash = ?").get(codeHash) as
+      | { client_id: string; redirect_uri: string; challenge: string; resource: string | null; expires_at: number; used_at: number | null; family_id: string | null }
+      | undefined;
+    if (!r) return undefined;
+    if (r.used_at === null) this.db.prepare("UPDATE oauth_codes SET used_at = ? WHERE code_hash = ?").run(this.now(), codeHash);
+    return { clientId: r.client_id, redirectUri: r.redirect_uri, challenge: r.challenge, resource: r.resource, expiresAt: r.expires_at, usedAt: r.used_at, familyId: r.family_id };
+  }
+
+  setOAuthCodeFamily(codeHash: string, familyId: string): void {
+    this.db.prepare("UPDATE oauth_codes SET family_id = ? WHERE code_hash = ?").run(familyId, codeHash);
+  }
+
+  addOAuthToken(t: { clientId: string; familyId: string; accessHash: string; refreshHash: string; resource: string | null; accessExpiresAt: number; refreshExpiresAt: number }): number {
+    return Number(
+      this.db
+        .prepare(
+          "INSERT INTO oauth_tokens (client_id, family_id, access_hash, refresh_hash, resource, access_expires_at, refresh_expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        )
+        .run(t.clientId, t.familyId, t.accessHash, t.refreshHash, t.resource, t.accessExpiresAt, t.refreshExpiresAt, this.now()).lastInsertRowid,
+    );
+  }
+
+  findOAuthTokenByAccess(accessHash: string): OAuthTokenRecord | undefined {
+    const r = this.db.prepare("SELECT * FROM oauth_tokens WHERE access_hash = ?").get(accessHash) as OAuthTokenRow | undefined;
+    return r ? toOAuthToken(r) : undefined;
+  }
+
+  findOAuthTokenByRefresh(refreshHash: string): OAuthTokenRecord | undefined {
+    const r = this.db.prepare("SELECT * FROM oauth_tokens WHERE refresh_hash = ?").get(refreshHash) as OAuthTokenRow | undefined;
+    return r ? toOAuthToken(r) : undefined;
+  }
+
+  /** Spends a refresh token: true only for the first caller. */
+  useOAuthRefresh(id: number): boolean {
+    return Number(this.db.prepare("UPDATE oauth_tokens SET refresh_used_at = ?, revoked = 1 WHERE id = ? AND refresh_used_at IS NULL AND revoked = 0").run(this.now(), id).changes) === 1;
+  }
+
+  revokeOAuthToken(id: number): void {
+    this.db.prepare("UPDATE oauth_tokens SET revoked = 1 WHERE id = ?").run(id);
+  }
+
+  revokeOAuthFamily(familyId: string): number {
+    return Number(this.db.prepare("UPDATE oauth_tokens SET revoked = 1 WHERE family_id = ? AND revoked = 0").run(familyId).changes);
+  }
+
+  /** Drops codes and tokens no one can use any more. */
+  purgeOAuth(): void {
+    const now = this.now();
+    this.db.prepare("DELETE FROM oauth_codes WHERE expires_at < ?").run(now - 3_600_000);
+    this.db.prepare("DELETE FROM oauth_tokens WHERE refresh_expires_at < ?").run(now);
+  }
+
   // --- agent tokens ------------------------------------------------------------
 
   addAgentToken(name: string, tokenHash: string): number {
@@ -1612,4 +1773,52 @@ export class Store {
       ...this.getLayer("device", client.id),
     };
   }
+}
+
+interface OAuthClientRow {
+  id: string;
+  name: string;
+  redirect_uris: string;
+  secret_hash: string | null;
+  source: string;
+  created_at: number;
+  last_used_at: number | null;
+}
+
+function toOAuthClient(r: OAuthClientRow): OAuthClientRecord {
+  return {
+    id: r.id,
+    name: r.name,
+    redirectUris: JSON.parse(r.redirect_uris) as string[],
+    hasSecret: r.secret_hash !== null,
+    source: r.source === "admin" ? "admin" : "dynamic",
+    createdAt: r.created_at,
+    lastUsedAt: r.last_used_at,
+  };
+}
+
+interface OAuthTokenRow {
+  id: number;
+  client_id: string;
+  family_id: string;
+  resource: string | null;
+  access_expires_at: number;
+  refresh_expires_at: number;
+  created_at: number;
+  refresh_used_at: number | null;
+  revoked: number;
+}
+
+function toOAuthToken(r: OAuthTokenRow): OAuthTokenRecord {
+  return {
+    id: r.id,
+    clientId: r.client_id,
+    familyId: r.family_id,
+    resource: r.resource,
+    accessExpiresAt: r.access_expires_at,
+    refreshExpiresAt: r.refresh_expires_at,
+    createdAt: r.created_at,
+    refreshUsedAt: r.refresh_used_at,
+    revoked: r.revoked !== 0,
+  };
 }

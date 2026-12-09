@@ -36,10 +36,10 @@ const note = (over: Partial<Input> = {}): Input => ({
 });
 
 describe("hook sources store", () => {
-  it("a fresh database ends at user_version 16", () => {
+  it("a fresh database ends at user_version 17", () => {
     const store = new Store(":memory:", fakeNow);
     const raw = (store as unknown as { db: DatabaseSync }).db;
-    expect((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(16);
+    expect((raw.prepare("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(17);
     store.close();
   });
 
