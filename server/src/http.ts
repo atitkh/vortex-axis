@@ -104,6 +104,48 @@ const CONSENT_SCRIPT = `(function () {
     var note = document.getElementById("signed-in");
     if (note) note.hidden = false;
   }
+  var form = document.querySelector("form");
+  if (!form || !window.fetch) return;
+  var msg = document.createElement("p");
+  msg.className = "err";
+  msg.hidden = true;
+  form.parentNode.insertBefore(msg, form);
+  function show(text, askToken) {
+    msg.textContent = text;
+    msg.hidden = false;
+    if (askToken) {
+      if (field) field.value = "";
+      var r = document.getElementById("token-row");
+      if (r) r.hidden = false;
+      var n = document.getElementById("signed-in");
+      if (n) n.hidden = true;
+    }
+    var buttons = form.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = false;
+  }
+  form.addEventListener("submit", function (e) {
+    e.preventDefault();
+    var body = new URLSearchParams(new FormData(form));
+    body.set("decision", e.submitter && e.submitter.value ? e.submitter.value : "approve");
+    var buttons = form.querySelectorAll("button");
+    for (var i = 0; i < buttons.length; i++) buttons[i].disabled = true;
+    msg.hidden = true;
+    fetch(form.action, { method: "POST", credentials: "same-origin", headers: { accept: "application/json", "content-type": "application/x-www-form-urlencoded" }, body: body.toString() })
+      .then(function (res) {
+        var type = res.headers.get("content-type") || "";
+        if (type.indexOf("application/json") === 0) {
+          return res.json().then(function (j) {
+            if (j && j.redirect) { msg.textContent = "Done. Going back to the app."; msg.className = "muted"; msg.hidden = false; window.location.assign(j.redirect); }
+            else show("Something went wrong.");
+          });
+        }
+        return res.text().then(function (t) {
+          var found = new DOMParser().parseFromString(t, "text/html").querySelector(".err");
+          show(found ? found.textContent : "Something went wrong (" + res.status + ").", res.status === 401);
+        });
+      })
+      .catch(function () { show("Could not reach Axis. Try again."); });
+  });
 })();
 `;
 
@@ -117,15 +159,23 @@ function sendOAuthPage(res: ServerResponse, status: number, title: string, inner
     "content-length": Buffer.byteLength(html),
     "cache-control": "no-store",
     pragma: "no-cache",
-    "content-security-policy": `default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
+    "content-security-policy": `default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; form-action ${formAction}; frame-ancestors 'none'; base-uri 'none'`,
   });
   res.end(html);
 }
 
 /** Sends the browser back to a redirect URI that was checked against the client's list, with the answer in the query. */
-function redirectBack(res: ServerResponse, redirectUri: string, params: Record<string, string | undefined>): void {
+function redirectBack(res: ServerResponse, redirectUri: string, params: Record<string, string | undefined>, asJson = false): void {
   const target = new URL(redirectUri);
   for (const [key, value] of Object.entries(params)) if (value !== undefined) target.searchParams.set(key, value);
+  if (asJson) {
+    // The consent page sends its form with fetch and navigates itself: a browser refuses to follow a redirect from a form
+    // post to another site under form-action, and Gemini's return address is another site.
+    const text = JSON.stringify({ redirect: target.toString() });
+    res.writeHead(200, { ...SECURITY_HEADERS, "content-type": "application/json", "content-length": Buffer.byteLength(text), "cache-control": "no-store", pragma: "no-cache" });
+    res.end(text);
+    return;
+  }
   res.writeHead(302, { ...SECURITY_HEADERS, location: target.toString(), "cache-control": "no-store", "content-length": 0 });
   res.end();
 }
@@ -904,6 +954,7 @@ export function createHttpHandler(deps: HttpDeps) {
           if (!/^application\/x-www-form-urlencoded\b/i.test(String(req.headers["content-type"] ?? ""))) throw new HttpError(400, "send the form as application/x-www-form-urlencoded");
           const form = new URLSearchParams((await readBytes(req, 8_192)).toString("utf8"));
           const csrf = form.get("csrf") ?? "";
+          const wantsJson = /application\/json/i.test(String(req.headers.accept ?? ""));
           const pending = pendingConsents.get(csrf);
           if (!pending || pending.expires <= now()) {
             pendingConsents.delete(csrf);
@@ -922,7 +973,7 @@ export function createHttpHandler(deps: HttpDeps) {
           const decision = form.get("decision");
           if (decision === "deny") {
             pendingConsents.delete(csrf);
-            return redirectBack(res, pending.redirectUri, { error: "access_denied", error_description: "the admin did not allow this app", state: pending.state });
+            return redirectBack(res, pending.redirectUri, { error: "access_denied", error_description: "the admin did not allow this app", state: pending.state }, wantsJson);
           }
           if (decision !== "approve") throw new HttpError(400, "decision must be approve or deny");
           try {
@@ -935,7 +986,7 @@ export function createHttpHandler(deps: HttpDeps) {
           pendingConsents.delete(csrf);
           const code = oauth.createCode({ clientId: pending.clientId, redirectUri: pending.redirectUri, codeChallenge: pending.codeChallenge, codeChallengeMethod: "S256", resource: pending.resource });
           activity?.note("admin", "", `OAuth app "${client.name}" was allowed to use the MCP door`, "info");
-          return redirectBack(res, pending.redirectUri, { code, state: pending.state });
+          return redirectBack(res, pending.redirectUri, { code, state: pending.state }, wantsJson);
         }
         res.setHeader("allow", "GET, POST");
         throw new HttpError(405, "GET or POST only");

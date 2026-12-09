@@ -4,6 +4,10 @@ What changed in VorteX Axis, newest first. One number covers the server and its 
 
 Numbers go `0.middle.last`: the middle one for a batch of new things, the last for fixes. Before 0.14.0 everything called itself 0.1.0; the entries below that are written back from the history.
 
+## Axis 0.81.2 (2026-12-09): OAuth consent works for harnesses on another site
+
+- The consent page now sends Approve and Deny with a script (`fetch`) and navigates to the return address itself. Before, the browser's `form-action` rule blocked the redirect from the form post to Gemini's return address (`oauth-redirect.googleusercontent.com`), so Approve did nothing. The server answers `{redirect}` as JSON when asked for JSON; a plain form post still gets the 302. A rejected admin token now shows the token field and a message again.
+
 ## Axis 0.81.1 (2026-12-08): OAuth registration accepts clients that ask for a secret
 
 - `POST /oauth/register` no longer refuses a client that asks for `token_endpoint_auth_method` `client_secret_post` or `client_secret_basic`. Self-registered clients are always public (PKCE), and the answer says `none`, as RFC 7591 allows. Gemini's connector failed with "Automatic registration with this server failed" before this.

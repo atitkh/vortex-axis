@@ -83,6 +83,23 @@ async function approve(clientId: string) {
 }
 
 describe("OAuth authorize and consent", () => {
+  it("answers a script's approve with the return address as JSON, not a redirect a browser may refuse", async () => {
+    await enable();
+    const clientId = await register();
+    const page = await open(authorizeUrl(clientId));
+    expect(page.res.headers.get("content-security-policy")).toContain("connect-src 'self'");
+    const done = await decide({ csrf: page.csrf!, decision: "approve", admin_token: ADMIN_TOKEN }, { accept: "application/json" });
+    expect(done.res.status).toBe(200);
+    expect(done.res.headers.get("content-type")).toContain("application/json");
+    const back = new URL(JSON.parse(done.html).redirect);
+    expect(`${back.origin}${back.pathname}`).toBe(REDIRECT);
+    expect(back.searchParams.get("state")).toBe("st-123");
+    expect(back.searchParams.get("code")).toBeTruthy();
+    const denied = await open(authorizeUrl(clientId));
+    const no = await decide({ csrf: denied.csrf!, decision: "deny" }, { accept: "application/json" });
+    expect(new URL(JSON.parse(no.html).redirect).searchParams.get("error")).toBe("access_denied");
+  });
+
   it("runs code + PKCE end to end into /mcp", async () => {
     await enable();
     const clientId = await register();
