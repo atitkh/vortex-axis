@@ -982,8 +982,9 @@ ${problem ? `<p class="err">${escapeHtml(problem)}</p>` : ""}
         }
         if (!body || typeof body !== "object" || Array.isArray(body)) return sendOAuthError(res, 400, "invalid_client_metadata", "send the client metadata as a JSON object");
         const meta = body as Record<string, unknown>;
-        const authMethod = meta.token_endpoint_auth_method ?? "none";
-        if (authMethod !== "none") return sendOAuthError(res, 400, "invalid_client_metadata", "only public clients (token_endpoint_auth_method none) may register themselves");
+        // Self-registered clients are always public (PKCE protects the code). RFC 7591 lets the server answer with a different
+        // token_endpoint_auth_method than the one asked for; some harnesses (Gemini) ask for client_secret_post or basic and
+        // report "automatic registration failed" when refused, so they are told "none" and carry on.
         const grants = meta.grant_types ?? ["authorization_code", "refresh_token"];
         if (!Array.isArray(grants) || grants.some((g) => g !== "authorization_code" && g !== "refresh_token")) {
           return sendOAuthError(res, 400, "invalid_client_metadata", "grant_types may hold only authorization_code and refresh_token");

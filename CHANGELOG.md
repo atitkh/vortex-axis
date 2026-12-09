@@ -4,6 +4,10 @@ What changed in VorteX Axis, newest first. One number covers the server and its 
 
 Numbers go `0.middle.last`: the middle one for a batch of new things, the last for fixes. Before 0.14.0 everything called itself 0.1.0; the entries below that are written back from the history.
 
+## Axis 0.81.1 (2026-12-08): OAuth registration accepts clients that ask for a secret
+
+- `POST /oauth/register` no longer refuses a client that asks for `token_endpoint_auth_method` `client_secret_post` or `client_secret_basic`. Self-registered clients are always public (PKCE), and the answer says `none`, as RFC 7591 allows. Gemini's connector failed with "Automatic registration with this server failed" before this.
+
 ## Axis 0.81.0 (2026-12-08): OAuth for the MCP door
 
 - `/mcp` accepts an OAuth access token as well as an agent token; both give the same holder ("MCP: <client name>") with the same lockout. Axis is its own authorization server: discovery at `/.well-known/oauth-protected-resource` and `/.well-known/oauth-authorization-server`, `POST /oauth/register` (dynamic clients), `/oauth/authorize` (consent), `/oauth/token`, `/oauth/revoke`; a 401 from `/mcp` carries `WWW-Authenticate: Bearer resource_metadata=...`.

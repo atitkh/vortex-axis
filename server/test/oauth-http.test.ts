@@ -99,9 +99,12 @@ describe("OAuth switched on", () => {
     const bad = await postJson("/oauth/register", { client_name: "x", redirect_uris: ["http://evil.example.com/cb"] });
     expect(bad.status).toBe(400);
     expect(bad.body).toEqual({ error: "invalid_redirect_uri", error_description: expect.any(String) });
-    expect((await postJson("/oauth/register", { client_name: "x", redirect_uris: [REDIRECT], token_endpoint_auth_method: "client_secret_post" })).body.error).toBe(
-      "invalid_client_metadata",
-    );
+    for (const method of ["client_secret_post", "client_secret_basic"]) {
+      const asked = await postJson("/oauth/register", { client_name: "x", redirect_uris: [REDIRECT], token_endpoint_auth_method: method });
+      expect(asked.status).toBe(201);
+      expect(asked.body.token_endpoint_auth_method).toBe("none");
+      expect(asked.body.client_secret).toBeUndefined();
+    }
   });
 
   it("trades a code for tokens, rotates the refresh token, and lets the access token into /mcp", async () => {
