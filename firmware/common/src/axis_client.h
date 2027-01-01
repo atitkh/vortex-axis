@@ -21,7 +21,7 @@
  * (`-D AXIS_FIRMWARE_VERSION=\"x.y.z\"`).
  */
 #ifndef AXIS_FIRMWARE_VERSION
-#define AXIS_FIRMWARE_VERSION "0.28.0"
+#define AXIS_FIRMWARE_VERSION "0.29.0"
 #endif
 
 namespace axis {
