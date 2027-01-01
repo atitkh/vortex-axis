@@ -6,6 +6,10 @@ Numbers go `0.middle.last`: the middle one for a batch of new things, the last f
 
 ## Unreleased
 
+## Axis 0.82.1 (2027-01-01): the release builds again
+
+- The boards' display library is now fetched from its git tag (v1.6.6): that version could no longer be installed from the PlatformIO registry, so the 0.82.0 release build failed. Carries board firmware 0.29.1 and 0.13.1.
+
 ## Board firmware 0.29.1 (Waveshare 1.8) (2027-01-01)
 
 - Cancelling a held talk no longer leaves part of the cross on the screen.
