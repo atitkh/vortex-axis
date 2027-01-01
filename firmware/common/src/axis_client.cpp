@@ -299,6 +299,8 @@ struct Client::Impl {
     bool wakePending = false, wakeToSend = false, startSent = false, onset = false, endWanted = false, quietWanted = false;
     const char *endReason = "silence";
     bool interruptWanted = false;
+    /** A finger took over a recording Axis already heard of: `audio.start` goes again, as a hold. */
+    bool holdUpgrade = false;
     String wakeId, turnId;
     /** What made this recording start, told to Axis with `audio.start`: wake, tap, follow_up or question. */
     const char *trigger = "tap";
@@ -1807,7 +1809,7 @@ struct Client::Impl {
     /** Forgets the recording in progress. Caller holds `audioLock`, or no recording can be running. */
     void dropRecordingLocked() {
         outHead = outTail = 0;
-        wakePending = wakeToSend = startSent = onset = endWanted = quietWanted = interruptWanted = false;
+        wakePending = wakeToSend = startSent = onset = endWanted = quietWanted = interruptWanted = holdUpgrade = false;
         self.held_ = false;
         self.recording_ = false;
     }
@@ -1958,7 +1960,7 @@ struct Client::Impl {
     void recordingTick() {
         if (!outRing) return;
         static int16_t block[SEND_BLOCK_SAMPLES];
-        bool sendWake = false, sendStart = false, sendEnd = false, quietNow = false, interruptNow = false;
+        bool sendWake = false, sendStart = false, sendEnd = false, quietNow = false, interruptNow = false, upgraded = false;
         size_t count = 0;
         String wid, tid;
         float score = 0, level = 0;
@@ -1992,7 +1994,11 @@ struct Client::Impl {
                 interruptWanted = false;
                 tid = turnId;
                 wid = wakeId;
+            } else if (self.recording_ && holdUpgrade) {
+                sendStart = upgraded = true;
+                tid = turnId;
             }
+            holdUpgrade = false;
             if (self.recording_ && startSent) {
                 while (count < SEND_BLOCK_SAMPLES && outTail != outHead) {
                     block[count++] = outRing[outTail];
@@ -2048,7 +2054,7 @@ struct Client::Impl {
             doc["trigger"] = trigger;
             send(doc);
             logf("recording %s (%s)", tid.c_str(), trigger);
-            self.turnsStarted_ = self.turnsStarted_ + 1;
+            if (!upgraded) self.turnsStarted_ = self.turnsStarted_ + 1;
         }
         if (count) socket.sendBIN((uint8_t *)block, count * sizeof(int16_t));
         if (sendEnd) {
@@ -2333,6 +2339,9 @@ bool Client::startHold(bool interruptFirst) {
         started = fresh = true;
     } else if (!m.endWanted && (!strcmp(m.trigger, "follow_up") || !strcmp(m.trigger, "question"))) {
         started = true;  // the device opened the microphone by itself: the finger takes that recording over
+        // Axis takes the limits from the trigger, so it has to hear that this is a hold now.
+        m.trigger = "hold";
+        m.holdUpgrade = m.startSent;
     }
     if (started) {
         heldAt_ = millis();

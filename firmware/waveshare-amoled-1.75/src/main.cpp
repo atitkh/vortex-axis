@@ -22,6 +22,7 @@
 #include <JPEGDEC.h>
 #include "glow.h"
 #include "battery_cue.h"
+#include "hold_ui.h"
 #include "codec.h"
 #include <esp_heap_caps.h>
 #include <mbedtls/base64.h>
@@ -246,6 +247,8 @@ static bool askShown = false;
 static bool screenOff = false, speakerOff = false, micOff = false, touchOff = false;
 // With touch switched off the panel is read and thrown away: no taps, holds, swipes, wake or count.
 static void onPress();
+// A held recording (or its preview) is on the screen: words keep above its timer and cross.
+static bool holdShown();
 static touch::Gesture pollTouch() {
     const touch::Gesture g = touch::poll();
     // Hold to talk: both are dealt with here, so every screen that reads touch gets them.
@@ -254,8 +257,13 @@ static touch::Gesture pollTouch() {
         return touch::Gesture::None;
     }
     if (g == touch::Gesture::Release) {
-        client.endHold(touchOff);
+        client.endHold(touchOff || holdui::cancelling());
         return touch::Gesture::None;
+    }
+    int px, py, x, y;
+    if (client.holding() && touch::fingerPosition(px, py)) {
+        display::toLogical(px, py, x, y);
+        holdui::finger(x, y);
     }
     return touchOff ? touch::Gesture::None : g;
 }
@@ -364,7 +372,8 @@ static int bodyTop() { return headTop() + display::lineHeight(3); }
 static int bodyRoom(int i) { return display::roomAt(bodyTop() + i * display::lineHeight(2), display::lineHeight(2)) - 16; }
 static int bodyLines() {
     int rows = 0;
-    while (rows < MAX_BODY_LINES && bodyRoom(rows) >= MIN_ROW_WIDTH) rows++;
+    const int bottom = holdShown() ? holdui::top() : display::height();
+    while (rows < MAX_BODY_LINES && bodyRoom(rows) >= MIN_ROW_WIDTH && bodyTop() + (rows + 1) * display::lineHeight(2) <= bottom) rows++;
     return rows;
 }
 
@@ -1260,13 +1269,18 @@ static void onPress() {
                       state.turn == axis::Turn::Transcribing || speaker::playing();
     if (!client.startHold(busy)) return;
     touch::claim();
+    int fx, fy, x, y;
+    if (touch::fingerPosition(fx, fy)) {
+        display::toLogical(fx, fy, x, y);
+        holdui::start(x, y);
+    }
     touches++;
     logOut.println("[touch] held: listening");
 }
 
 // ---- diagnostics: `preview NAME` puts a made-up state on the screen for a minute ----------------
 // For checking the round layout without Axis: what Axis would send is laid over the snapshot.
-static const char *const PREVIEWS[] = {"ask", "ask4", "ask6", "reply", "speak", "thinking", "listening", "timer", "task", "steps", "error", "setup", "idle", "inbox", "inboxlist"};
+static const char *const PREVIEWS[] = {"ask", "ask4", "ask6", "reply", "speak", "thinking", "listening", "hold", "timer", "task", "steps", "error", "setup", "idle", "inbox", "inboxlist"};
 static const int PREVIEW_COUNT = sizeof PREVIEWS / sizeof PREVIEWS[0];
 static volatile int previewWanted = -1;
 static volatile uint32_t previewRequests = 0;
@@ -1285,6 +1299,8 @@ static void inboxMark(uint32_t id, bool dismiss) {
     if (previewShown >= 0) logOut.printf("[inbox] %s %u (preview: not sent)\n", dismiss ? "dismiss" : "read", (unsigned)id);
     else client.inboxAct(id, dismiss);
 }
+
+static bool holdShown() { return client.holding() || (previewShown >= 0 && !strcmp(PREVIEWS[previewShown], "hold")); }
 
 static void applyPreview(axis::Snapshot &s, uint32_t now) {
     const char *name = PREVIEWS[previewShown];
@@ -1315,7 +1331,7 @@ static void applyPreview(axis::Snapshot &s, uint32_t now) {
         s.turn = axis::Turn::Thinking;
         s.transcript = "what is the weather like tomorrow";
         s.doing = "search";
-    } else if (!strcmp(name, "listening")) {
+    } else if (!strcmp(name, "listening") || !strcmp(name, "hold")) {
         s.turn = axis::Turn::Listening;
     } else if (!strcmp(name, "timer")) {
         s.timerLabel = "pasta";
@@ -1850,6 +1866,7 @@ void loop() {
         faceY = -1;
     }
     if (pictureUntil) {
+        holdui::hide();
         const touch::Gesture g = pollTouch();
         if (g != touch::Gesture::None && g != touch::Gesture::Tap) onGesture(g);
         const bool speaking = speaker::playing() || state.turn == axis::Turn::Speaking;
@@ -1892,6 +1909,7 @@ void loop() {
 
     // The edge frame for setting the picture offset has the screen to itself while it shows.
     if (edgesUntil) {
+        holdui::hide();
         if (client.holding()) pollTouch();  // so that lifting the finger is not missed
         if ((int32_t)(millis() - edgesUntil) < 0) {
             if (!edgesDrawn) {
@@ -1938,7 +1956,8 @@ void loop() {
     }
 
     // A question with choices has its own layout until it is answered or gives up.
-    const bool wantAsk = state.link == axis::Link::Online && state.choiceCount > 0;
+    // While an answer is held the buttons make way for the timer and the cross.
+    const bool wantAsk = state.link == axis::Link::Online && state.choiceCount > 0 && !client.holding();
     if (wantAsk != askShown || (wantAsk && askDrawn != state.askId && !askDrawn.isEmpty())) {
         askShown = wantAsk;
         askDrawn = "";
@@ -1992,7 +2011,16 @@ void loop() {
     }
 
     // The battery mark at the bottom, on its own small block, after the face and the words.
-    batterycue::draw(started, client.settingInt("batteryGlyph", 1) != 0);
+    batterycue::draw(started, !holdShown() && client.settingInt("batteryGlyph", 1) != 0);
+    // The held recording's timer and cancel cross, once the face has made room above them.
+    if (holdShown()) {
+        if (faceY == faceTop() && faceSide == TEXT_FACE)
+            holdui::draw(started, client.holding() ? client.holdElapsedMs() : started - previewStarted);
+    } else if (holdui::hide()) {
+        display::clearBand(holdui::top(), display::height() - holdui::top());
+        redrawAll = true;
+        askDrawn = "";
+    }
     // The inbox dot, top centre, only on the idle face with nothing else going on.
     drawInboxDot(!askShown && state.link == axis::Link::Online && state.turn == axis::Turn::Idle && !client.listening() &&
                  !speaker::playing() && state.updatePercent < 0 &&

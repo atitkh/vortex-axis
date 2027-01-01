@@ -522,6 +522,17 @@ export class TurnManager {
           this.port.send(session, { t: "error", code: "busy", message: "that wake was not granted" });
           return;
         }
+        // A finger held down takes over a recording the device opened by itself: the same turn, said again as a
+        // "hold". What has arrived is kept; only the limits change.
+        const running = this.captures.get(id);
+        if (running && running.turnId === message.turnId && message.trigger === "hold") {
+          running.startedBy = "hold";
+          running.maxBytes = Math.floor((this.options.maxHoldUtteranceMs * running.format.sampleRate * 2) / 1000);
+          const asking = this.asks.get(id);
+          if (asking) asking.hardStop = Math.max(asking.hardStop, Date.now() + this.options.maxHoldUtteranceMs + 30_000);
+          this.options.live?.words(id, message.turnId, { startedBy: "hold" });
+          return;
+        }
         // An answer to a question asked mid-turn must not cancel the turn that is waiting for it.
         if (!this.asks.has(id)) this.cancelActive(session, true);
         const bytesPerMs = (message.format.sampleRate * 2) / 1000;

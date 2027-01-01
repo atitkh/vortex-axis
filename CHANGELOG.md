@@ -6,6 +6,7 @@ Numbers go `0.middle.last`: the middle one for a batch of new things, the last f
 
 ## Unreleased
 
+- Both boards, while a talk is held: the time it has run and a cancel cross at the bottom; slide onto the cross and lift to throw it away. A hold that takes over a follow-up or a question's listening now gets the 120 s limit too (needs this Axis). Compile-checked only, not flashed.
 - Hold to talk on both boards (compile-checked only, not flashed or tried): a finger resting for about 400 ms records until it lifts (up to 120 s), silence does not end it, and it interrupts an answer. The "hold" gesture is no longer sent to Axis or Home Assistant; the inbox list's hold to dismiss is unchanged.
 - Hold to talk, server side: a recording sent with `trigger: "hold"` may be 120 s long (`AXIS_MAX_HOLD_UTTERANCE_MS`); others stay at 30 s. Speech recognition and voiceprint matching allow more time for long audio, and an open question waits for a held answer. Server tests only: no board sends it yet in this change, and a 2-minute recording has not been through a real speech service or the realtime voice.
 - The built-in Silent profile no longer switches touch off (Pocket still does). A stored Silent that was only the old default follows; an edited one is kept.
