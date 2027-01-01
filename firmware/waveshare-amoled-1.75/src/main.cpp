@@ -60,7 +60,7 @@ static const axis::SettingDef SETTINGS[] = {
     {"lowBatteryBelow", "Low battery look", "number", "Battery", "Below this charge the idle face turns sleepy (slower, a little dimmer) and a small battery mark with the percent stays at the bottom of the screen. Never a sound. 0 turns it off; 1 to 4 count as 5.", "15", 0, 30, "%", nullptr},
     {"batteryGlyph", "Battery mark", "toggle", "Battery", "The small battery mark at the bottom of the screen at low battery and while charging (with a bolt).", "1", 0, 0, nullptr, nullptr},
     {"roomSound", "Room sound to Axis", "toggle", "Home Assistant", "How loud the room is, every few seconds, and whether there is sound in it, for Home Assistant. Levels only, never audio; the device's own speech is left out.", "1", 0, 0, nullptr, nullptr},
-    {"gestures", "Gestures to Axis", "toggle", "Home Assistant", "A hold or a swipe on the screen goes to Axis, which hands it to Home Assistant as an event to automate. A tap still talks.", "1", 0, 0, nullptr, nullptr},
+    {"gestures", "Gestures to Axis", "toggle", "Home Assistant", "A swipe on the screen goes to Axis, which hands it to Home Assistant as an event to automate. A tap or a hold talks.", "1", 0, 0, nullptr, nullptr},
 };
 static const axis::ActionDef ACTIONS[] = {
     {"cue", "Play listening cue", "The tone it plays when it starts listening.", false},
@@ -245,8 +245,18 @@ static bool askShown = false;
 // What an admin switched off on the Axis admin page (the capabilitiesOff setting): usually nothing.
 static bool screenOff = false, speakerOff = false, micOff = false, touchOff = false;
 // With touch switched off the panel is read and thrown away: no taps, holds, swipes, wake or count.
+static void onPress();
 static touch::Gesture pollTouch() {
     const touch::Gesture g = touch::poll();
+    // Hold to talk: both are dealt with here, so every screen that reads touch gets them.
+    if (g == touch::Gesture::Press) {
+        if (!touchOff) onPress();
+        return touch::Gesture::None;
+    }
+    if (g == touch::Gesture::Release) {
+        client.endHold(touchOff);
+        return touch::Gesture::None;
+    }
     return touchOff ? touch::Gesture::None : g;
 }
 // The panel has been blanked for screenOff; drawing starts again from nothing once it is back.
@@ -1121,7 +1131,7 @@ static void drawAsk(const AskLayout &l) {
     redrawAll = false;
 }
 
-/** A hold or a swipe, which the board has no use for itself, goes to Axis (and from there to Home Assistant). */
+/** A swipe, which the board has no use for itself, goes to Axis (and from there to Home Assistant). */
 static void onGesture(touch::Gesture g) {
     // While the inbox list is open a hold is for it: on a row it dismisses that one, and it is never sent on.
     if (g == touch::Gesture::Hold && inboxOpenUntil) {
@@ -1134,8 +1144,9 @@ static void onGesture(touch::Gesture g) {
         if (id) inboxMark(id, true);
         return;
     }
-    const char *name = "hold";
-    if (g == touch::Gesture::Swipe) {
+    if (g != touch::Gesture::Swipe) return;  // a hold is for talking (onPress), not a gesture to send
+    const char *name;
+    {
         int x0, y0, x1, y1, a, b, c, d;
         touch::swipeEnds(x0, y0, x1, y1);
         // Directions as the screen shows them, whichever way up the device stands.
@@ -1229,6 +1240,28 @@ static void onTap() {
     }
     if (micOff) return;
     if (state.link == axis::Link::Online) client.startListening();
+}
+
+/**
+ * A finger resting on the glass talks for as long as it stays. An answer being spoken or worked out is
+ * interrupted. Where this does nothing, the touch stays an ordinary one (a tap, or the inbox's hold).
+ */
+static void onPress() {
+    if (!hasMic || micOff || screenOff || inboxOpenUntil || state.link != axis::Link::Online) return;
+    if (askShown) {
+        // The answer buttons are for tapping.
+        const AskLayout l = askLayout();
+        int px, py, x, y;
+        touch::tapPoint(px, py);
+        display::toLogical(px, py, x, y);
+        if (y >= l.top && y < l.top + l.rows * l.rowHeight) return;
+    }
+    const bool busy = state.turn == axis::Turn::Speaking || state.turn == axis::Turn::Thinking ||
+                      state.turn == axis::Turn::Transcribing || speaker::playing();
+    if (!client.startHold(busy)) return;
+    touch::claim();
+    touches++;
+    logOut.println("[touch] held: listening");
 }
 
 // ---- diagnostics: `preview NAME` puts a made-up state on the screen for a minute ----------------
@@ -1859,6 +1892,7 @@ void loop() {
 
     // The edge frame for setting the picture offset has the screen to itself while it shows.
     if (edgesUntil) {
+        if (client.holding()) pollTouch();  // so that lifting the finger is not missed
         if ((int32_t)(millis() - edgesUntil) < 0) {
             if (!edgesDrawn) {
                 display::clear();

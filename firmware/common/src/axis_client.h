@@ -284,6 +284,23 @@ class Client {
     /** Ends the recording now and sends what was said, or with `discard` throws it away. */
     void stopListening(bool discard = false);
 
+    /**
+     * Hold to talk: starts a recording (trigger "hold") that silence does not end, or takes over a follow-up or a
+     * question's listening. `interruptFirst` stops the answer being spoken or worked out. It ends with endHold,
+     * after 120 s, or after 30 s in which nobody spoke. False when it cannot start (also while a tap or wake
+     * recording runs).
+     */
+    bool startHold(bool interruptFirst);
+
+    /** Ends a held recording: sends what was said, or throws it away with `discard` or when no speech was heard. */
+    void endHold(bool discard = false);
+
+    /** True while a held recording is running. */
+    bool holding() const { return held_; }
+
+    /** How long the held recording has run, in ms. 0 without one. */
+    uint32_t holdElapsedMs() const { return held_ ? millis() - heldAt_ : 0; }
+
     /** True from a wake or a tap until the recording has gone to Axis. */
     bool listening() const { return recording_; }
 
@@ -314,6 +331,8 @@ class Client {
     volatile uint32_t inboxActs_[4] = {};
     volatile uint8_t inboxHead_ = 0, inboxTail_ = 0;
     volatile bool recording_ = false;
+    volatile bool held_ = false;
+    volatile uint32_t heldAt_ = 0;
     volatile bool micOff_ = false;
     volatile bool speakerOff_ = false;
     volatile bool online_ = false;

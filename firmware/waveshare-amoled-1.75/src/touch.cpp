@@ -11,6 +11,10 @@ namespace {
 const uint32_t TAP_MAX_MS = 700;
 const int TAP_MAX_MOVE = 60;  // the 1.8's numbers: this panel has a similar pixel pitch
 const uint32_t HOLD_MAX_MS = 4000;
+// A finger resting this long is reported while still down (Press).
+const uint32_t PRESS_MS = 400;
+// A claimed touch is not given up for failed reads until nothing has been heard for this long.
+const uint32_t HELD_LIFT_MS = 1000;
 const int SWIPE_MIN_MOVE = 100;
 const uint32_t SWIPE_MAX_MS = 1000;
 // After this many failed reads the controller is assumed asleep and is only poked now and then.
@@ -23,7 +27,7 @@ uint32_t lastRetry = 0, lastTouch = 0, lastReport = 0;
 // With no report at all this long while a finger was down, it has lifted.
 const uint32_t LIFT_AFTER_MS = 200;
 
-bool down = false;
+bool down = false, pressed = false, claimed = false;
 uint32_t downAt = 0;
 int startX = 0, startY = 0, lastX = 0, lastY = 0, farthest = 0;
 
@@ -82,7 +86,7 @@ bool read(int &x, int &y, bool &ok) {
     if (failures >= BACKOFF_AFTER) {
         // Probably asleep or wedged: reset it now and then rather than flooding the bus.
         if (millis() - lastRetry < RETRY_MS) {
-            ok = true;
+            ok = !claimed;  // a held finger is only given up after HELD_LIFT_MS
             return false;
         }
         lastRetry = millis();
@@ -135,7 +139,7 @@ Gesture poll() {
     const bool seen = read(x, y, ok);
     const uint32_t now = millis();
     // A failed read or a stale report says nothing about the finger, unless nothing has been heard for a while.
-    if (!ok && !(down && now - lastReport > LIFT_AFTER_MS)) return Gesture::None;
+    if (!ok && !(down && now - lastReport > (claimed ? HELD_LIFT_MS : LIFT_AFTER_MS))) return Gesture::None;
     if (ok) lastReport = now;
     const bool touching = ok && seen;
     if (touching) {
@@ -146,15 +150,24 @@ Gesture poll() {
             startX = lastX = x;
             startY = lastY = y;
             farthest = 0;
+            pressed = claimed = false;
         } else {
             lastX = x;
             lastY = y;
             farthest = max(farthest, max(abs(x - startX), abs(y - startY)));
         }
+        if (!pressed && farthest <= TAP_MAX_MOVE && now - downAt >= PRESS_MS) {
+            pressed = true;
+            return Gesture::Press;
+        }
         return Gesture::None;
     }
     if (!down) return Gesture::None;
     down = false;
+    if (claimed) {
+        claimed = false;
+        return Gesture::Release;
+    }
     const uint32_t held = now - downAt;
     if (farthest <= TAP_MAX_MOVE) {
         if (held <= TAP_MAX_MS) return Gesture::Tap;
@@ -180,6 +193,17 @@ void dump(Print &out, int reads) {
 }
 
 bool tapped() { return poll() == Gesture::Tap; }
+
+void claim() {
+    if (down) claimed = true;
+}
+
+bool fingerPosition(int &x, int &y) {
+    if (!down) return false;
+    x = lastX;
+    y = lastY;
+    return true;
+}
 
 void swipeEnds(int &x0, int &y0, int &x1, int &y1) {
     x0 = startX;

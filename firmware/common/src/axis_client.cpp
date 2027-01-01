@@ -54,6 +54,9 @@ const size_t MAX_PICTURE_BYTES = 300000;
 const uint32_t MIC_RATE = 16000;
 // What a recording can hold while the network catches up: six seconds.
 const size_t OUT_RING_SAMPLES = MIC_RATE * 6;
+// Hold to talk: the longest held recording (Axis takes 120 s), and how long a finger may rest with nobody speaking.
+const uint32_t HOLD_MAX_RECORD_MS = 120000;
+const uint32_t HOLD_NO_SPEECH_MS = 30000;
 // The last second of audio, kept so the start of a sentence is not lost to the time it takes to notice it.
 const size_t PRE_RING_SAMPLES = MIC_RATE;
 const size_t PRE_ROLL_SAMPLES = MIC_RATE / 5;
@@ -295,6 +298,7 @@ struct Client::Impl {
     size_t outHead = 0, outTail = 0, preHead = 0, preFill = 0;
     bool wakePending = false, wakeToSend = false, startSent = false, onset = false, endWanted = false, quietWanted = false;
     const char *endReason = "silence";
+    bool interruptWanted = false;
     String wakeId, turnId;
     /** What made this recording start, told to Axis with `audio.start`: wake, tap, follow_up or question. */
     const char *trigger = "tap";
@@ -1803,7 +1807,8 @@ struct Client::Impl {
     /** Forgets the recording in progress. Caller holds `audioLock`, or no recording can be running. */
     void dropRecordingLocked() {
         outHead = outTail = 0;
-        wakePending = wakeToSend = startSent = onset = endWanted = quietWanted = false;
+        wakePending = wakeToSend = startSent = onset = endWanted = quietWanted = interruptWanted = false;
+        self.held_ = false;
         self.recording_ = false;
     }
 
@@ -1812,6 +1817,24 @@ struct Client::Impl {
         xSemaphoreTake(audioLock, portMAX_DELAY);
         dropRecordingLocked();
         xSemaphoreGive(audioLock);
+    }
+
+    /** Ends the recording: sends what was said, or throws it away. Caller holds `audioLock` and one is running. */
+    void stopLocked(bool discard, const char *reason = "silence") {
+        self.held_ = false;
+        if (discard || !onset || wakePending) {
+            // Nothing worth sending yet, or the caller does not want it. If Axis already heard `audio.start`, it is told.
+            if (startSent) {
+                endWanted = true;
+                endReason = "cancel";
+                outTail = outHead;
+            } else {
+                dropRecordingLocked();
+            }
+        } else {
+            endWanted = true;
+            endReason = reason;
+        }
     }
 
     struct VadLimits {
@@ -1902,7 +1925,7 @@ struct Client::Impl {
         xSemaphoreTake(audioLock, portMAX_DELAY);
         const bool spoken = onset;
         xSemaphoreGive(audioLock);
-        if (!spoken) self.stopListening(true);
+        if (!spoken && !self.held_) self.stopListening(true);
     }
 
     /** Opens the microphone without a wake word or a tap, for `waitMs` of silence at most. Client task only. */
@@ -1935,7 +1958,7 @@ struct Client::Impl {
     void recordingTick() {
         if (!outRing) return;
         static int16_t block[SEND_BLOCK_SAMPLES];
-        bool sendWake = false, sendStart = false, sendEnd = false, quietNow = false;
+        bool sendWake = false, sendStart = false, sendEnd = false, quietNow = false, interruptNow = false;
         size_t count = 0;
         String wid, tid;
         float score = 0, level = 0;
@@ -1943,6 +1966,11 @@ struct Client::Impl {
         uint32_t spokenMs = 0, peak = 0, room = 0;
 
         xSemaphoreTake(audioLock, portMAX_DELAY);
+        if (self.recording_ && self.held_) {
+            const uint32_t heldFor = millis() - self.heldAt_;
+            if (heldFor >= HOLD_MAX_RECORD_MS) stopLocked(false, "max");
+            else if (!onset && heldFor >= HOLD_NO_SPEECH_MS) stopLocked(true);
+        }
         if (self.recording_) {
             quietNow = quietWanted;
             quietWanted = false;
@@ -1960,6 +1988,8 @@ struct Client::Impl {
             if (self.recording_ && !wakePending && !startSent) {
                 startSent = true;
                 sendStart = true;
+                interruptNow = interruptWanted;
+                interruptWanted = false;
                 tid = turnId;
                 wid = wakeId;
             }
@@ -1998,6 +2028,13 @@ struct Client::Impl {
             doc["level"] = level;
             send(doc);
             logf("wake sent (score %.2f)", score);
+        }
+        // A hold over an answer: Axis hears the interrupt before the new recording, so that it does not cancel it.
+        if (interruptNow) {
+            quiet();
+            JsonDocument doc;
+            doc["t"] = "interrupt";
+            send(doc);
         }
         if (sendStart) {
             JsonDocument doc;
@@ -2235,6 +2272,7 @@ void Client::feedAudio(const int16_t *samples, size_t count) {
                 m.flushPreRoll(PRE_ROLL_SAMPLES);
                 break;
             case Vad::Event::NoSpeech:
+                if (held_) break;
                 m.endWanted = true;
                 m.endReason = "cancel";
                 break;
@@ -2244,7 +2282,7 @@ void Client::feedAudio(const int16_t *samples, size_t count) {
     } else {
         m.outWrite(samples, count);
         const Vad::Event event = m.vad.step(loud, blockMs);
-        if (event == Vad::Event::Silence || event == Vad::Event::TooLong) {
+        if (!held_ && (event == Vad::Event::Silence || event == Vad::Event::TooLong)) {
             m.endWanted = true;
             m.endReason = event == Vad::Event::Silence ? "silence" : "max";
         }
@@ -2271,6 +2309,45 @@ void Client::wakeHeard(float score, float level) {
         m.settleLeft = WAKE_SETTLE_SAMPLES;
         recording_ = true;
     }
+    xSemaphoreGive(m.audioLock);
+}
+
+bool Client::startHold(bool interruptFirst) {
+    Impl &m = *impl_;
+    if (!m.outRing || !online_ || micOff_) return false;
+    const Impl::VadLimits limits = m.vadLimits();
+    const size_t cue = m.cueSamples();
+    bool started = false, fresh = false;
+    xSemaphoreTake(m.audioLock, portMAX_DELAY);
+    if (!recording_) {
+        m.dropRecordingLocked();
+        m.vad.begin(0, limits.silenceMs, 0);
+        m.wakeId = "";
+        m.trigger = "hold";
+        m.turnId = m.newTurnId();
+        m.quietWanted = true;
+        m.interruptWanted = interruptFirst;
+        m.preFill = 0;
+        m.settleLeft = cue;
+        recording_ = true;
+        started = fresh = true;
+    } else if (!m.endWanted && (!strcmp(m.trigger, "follow_up") || !strcmp(m.trigger, "question"))) {
+        started = true;  // the device opened the microphone by itself: the finger takes that recording over
+    }
+    if (started) {
+        heldAt_ = millis();
+        held_ = true;
+    }
+    xSemaphoreGive(m.audioLock);
+    if (fresh && cue > 0) m.playCue();
+    return started;
+}
+
+void Client::endHold(bool discard) {
+    Impl &m = *impl_;
+    if (!m.outRing || !held_) return;
+    xSemaphoreTake(m.audioLock, portMAX_DELAY);
+    if (recording_ && held_) m.stopLocked(discard);
     xSemaphoreGive(m.audioLock);
 }
 
@@ -2301,21 +2378,7 @@ void Client::stopListening(bool discard) {
     Impl &m = *impl_;
     if (!m.outRing || !recording_) return;
     xSemaphoreTake(m.audioLock, portMAX_DELAY);
-    if (recording_) {
-        if (discard || !m.onset || m.wakePending) {
-            // Nothing worth sending yet, or the caller does not want it. If Axis already heard `audio.start`, it is told.
-            if (m.startSent) {
-                m.endWanted = true;
-                m.endReason = "cancel";
-                m.outTail = m.outHead;
-            } else {
-                m.dropRecordingLocked();
-            }
-        } else {
-            m.endWanted = true;
-            m.endReason = "silence";
-        }
-    }
+    if (recording_) m.stopLocked(discard);
     xSemaphoreGive(m.audioLock);
 }
 

@@ -8,14 +8,24 @@ namespace touch {
 
 bool begin();
 
-enum class Gesture { None, Tap, Hold, Swipe };
+enum class Gesture { None, Tap, Hold, Swipe, Press, Release };
 
 /**
  * What the finger just did, once, when it lifts: a tap (short, stays put), a hold (stays put for longer)
- * or a swipe (travels across the glass quickly). None otherwise. Poll every frame or so; use either this or
+ * or a swipe (travels across the glass quickly). None otherwise.
+ *
+ * One thing comes while the finger is still down: Press, once, when it has rested in place for about 400 ms.
+ * Calling claim() then makes the touch the caller's: it gives no tap, hold or swipe, only Release when it lifts.
+ * Not claimed, the touch ends as it always did. Poll every frame or so; use either this or
  * tapped(), not both.
  */
 Gesture poll();
+
+/** Takes over the touch that is down (after Press): it will end in Release and nothing else. */
+void claim();
+
+/** Where the finger is now, in the panel's own coordinates. False, and nothing written, with no finger down. */
+bool fingerPosition(int &x, int &y);
 
 /** True once, when a finger touched down and lifted again without moving far or lingering. Poll every frame or so. */
 bool tapped();
