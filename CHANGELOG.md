@@ -4,6 +4,11 @@ What changed in VorteX Axis, newest first. One number covers the server and its 
 
 Numbers go `0.middle.last`: the middle one for a batch of new things, the last for fixes. Before 0.14.0 everything called itself 0.1.0; the entries below that are written back from the history.
 
+## Unreleased
+
+- Hold to talk, server side: a recording sent with `trigger: "hold"` may be 120 s long (`AXIS_MAX_HOLD_UTTERANCE_MS`); others stay at 30 s. Speech recognition and voiceprint matching allow more time for long audio, and an open question waits for a held answer. Server tests only: no board sends it yet in this change, and a 2-minute recording has not been through a real speech service or the realtime voice.
+- The built-in Silent profile no longer switches touch off (Pocket still does). A stored Silent that was only the old default follows; an edited one is kept.
+
 ## Axis 0.81.2 (2026-12-09): OAuth consent works for harnesses on another site
 
 - The consent page now sends Approve and Deny with a script (`fetch`) and navigates to the return address itself. Before, the browser's `form-action` rule blocked the redirect from the form post to Gemini's return address (`oauth-redirect.googleusercontent.com`), so Approve did nothing. The server answers `{redirect}` as JSON when asked for JSON; a plain form post still gets the 302. A rejected admin token now shows the token field and a message again.

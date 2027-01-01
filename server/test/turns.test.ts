@@ -278,6 +278,16 @@ describe("a voice turn", () => {
     expect(fakes.heard[0]!.bytes).toBe(pcm(250).length);
   });
 
+  it("gives a recording made while a finger is held the longer limit", async () => {
+    await restart({ maxUtteranceMs: 250, maxHoldUtteranceMs: 400 });
+    const { client } = await ready();
+    client.send({ t: "audio.start", turnId: "t1", format: UPSTREAM_AUDIO_FORMAT, trigger: "hold" });
+    for (let i = 0; i < 6; i++) client.sendAudio(pcm(100));
+    client.send({ t: "audio.end", turnId: "t1", reason: "max" });
+    await client.next("speak.end");
+    expect(fakes.heard[0]!.bytes).toBe(pcm(400).length);
+  });
+
   it("refuses audio from a client without a mic", async () => {
     const { client } = await ready(["speaker"]);
     client.send({ t: "audio.start", turnId: "t1", format: UPSTREAM_AUDIO_FORMAT });

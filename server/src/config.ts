@@ -52,6 +52,7 @@ export interface Config {
   chargeCurrent: number;
   /** Longest utterance accepted from a client. */
   maxUtteranceMs: number;
+  maxHoldUtteranceMs: number;
   /** How often upstream services are checked. 0 turns the checks off. */
   healthIntervalMs: number;
   stt: { url: string; model: string; apiKey: string | undefined } | undefined;
@@ -175,6 +176,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dockChargeLimit: Math.max(50, Math.min(100, integer("AXIS_DOCK_CHARGE_LIMIT", env.AXIS_DOCK_CHARGE_LIMIT, 80))),
     chargeCurrent: Math.max(100, Math.min(1000, integer("AXIS_CHARGE_CURRENT", env.AXIS_CHARGE_CURRENT, 1000))),
     maxUtteranceMs: integer("AXIS_MAX_UTTERANCE_MS", env.AXIS_MAX_UTTERANCE_MS, 30 * 1000),
+    maxHoldUtteranceMs: integer("AXIS_MAX_HOLD_UTTERANCE_MS", env.AXIS_MAX_HOLD_UTTERANCE_MS, 120 * 1000),
     healthIntervalMs: integer("AXIS_HEALTH_INTERVAL_MS", env.AXIS_HEALTH_INTERVAL_MS, 30 * 1000),
     voiceprintUrl: env.AXIS_VOICEPRINT_URL || undefined,
     stt: env.AXIS_STT_URL

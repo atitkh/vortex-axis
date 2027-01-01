@@ -79,7 +79,7 @@ The four clients:
 
 ### Capabilities off by profile (unreleased)
 
-A profile can also switch capabilities off (`capabilitiesOff`, `docs/design.md` "Profiles"). Clients need nothing new: they read the same `capabilitiesOff` setting, which the hub now sends as the device's own switches plus the profile's, so a board or page that already honours it follows a profile (silent and pocket switch touch off). The server's record keeps `reported` and `off` as they were and adds `profileOff`; leaving the profile returns only what it took.
+A profile can also switch capabilities off (`capabilitiesOff`, `docs/design.md` "Profiles"). Clients need nothing new: they read the same `capabilitiesOff` setting, which the hub now sends as the device's own switches plus the profile's, so a board or page that already honours it follows a profile (pocket switches touch off). The server's record keeps `reported` and `off` as they were and adds `profileOff`; leaving the profile returns only what it took.
 
 ### Touch points
 

@@ -51,6 +51,7 @@ export function config(overrides: Partial<Config> = {}): Config {
     dockChargeLimit: 80,
     chargeCurrent: 1000,
     maxUtteranceMs: 30_000,
+    maxHoldUtteranceMs: 120_000,
     healthIntervalMs: 0,
     stt: undefined,
     tts: undefined,

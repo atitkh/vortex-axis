@@ -194,6 +194,7 @@ export async function startApp(config: Config, options: StartOptions = {}): Prom
     // Read at each wake, so a margin saved on the Wake words page applies at once.
     wakeMargin: () => config.wakeMargin,
     maxUtteranceMs: config.maxUtteranceMs,
+    maxHoldUtteranceMs: config.maxHoldUtteranceMs,
     outputHoldMs: config.outputHoldMs,
     timeZone: config.timeZone,
     // Read at each check, so a level saved on the Integrations page applies with the next readings.

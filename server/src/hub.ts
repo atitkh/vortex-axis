@@ -85,6 +85,8 @@ export interface HubOptions {
   /** See TurnOptions.wakeMargin. */
   wakeMargin?: () => number;
   maxUtteranceMs?: number;
+  /** See TurnOptions.maxHoldUtteranceMs. */
+  maxHoldUtteranceMs?: number;
   playbackGraceMs?: number;
   /** How long the last client spoken to stays the default place to answer. */
   outputHoldMs?: number;
@@ -161,6 +163,7 @@ export class Hub implements TurnPort {
       wakeWindowMs: this.wakeWindowMs,
       ...(options.wakeMargin ? { wakeMargin: options.wakeMargin } : {}),
       maxUtteranceMs: options.maxUtteranceMs ?? 30_000,
+      maxHoldUtteranceMs: options.maxHoldUtteranceMs ?? 120_000,
       ...(options.playbackGraceMs === undefined ? {} : { playbackGraceMs: options.playbackGraceMs }),
       record: (turn, session) => this.activity?.turn(turn, session.client.name),
       live: options.live,

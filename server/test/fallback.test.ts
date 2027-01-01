@@ -229,6 +229,13 @@ describe("speech recognition over ranked entries", () => {
     expect(b.seen).toHaveLength(0);
   });
 
+  it("gives a long recording longer than the usual limit", async () => {
+    const slow: SpeechToText = { transcribe: () => new Promise((resolve) => setTimeout(() => resolve("all of it"), 150)), healthy: async () => true };
+    const stt = new FallbackSpeechToText(ranked([slow]), { cooldownSeconds: 60, attemptMs: 50 });
+    // A second of 16 kHz mono allows half a second.
+    expect(await stt.transcribe(Buffer.alloc(32_000), FORMAT)).toBe("all of it");
+  });
+
   it("throws the last error when every entry fails", async () => {
     const stt = new FallbackSpeechToText(ranked([fakeStt("fail").service, fakeStt("fail").service]), { cooldownSeconds: 60 });
     await expect(stt.transcribe(Buffer.alloc(320), FORMAT)).rejects.toThrow("HTTP 503");

@@ -289,7 +289,9 @@ export class Voiceprints {
     const service = this.options.service();
     if (!service) return this.unsure("no voiceprint service is set up", started);
     try {
-      const { embedding, seconds } = await service.embed(pcm, format, signal ?? AbortSignal.timeout(3000));
+      // A long recording (hold to talk) takes longer: a tenth of its length, at least 3 s.
+      const limit = Math.max(3000, Math.round(pcm.length / 2 / format.channels / format.sampleRate * 100));
+      const { embedding, seconds } = await service.embed(pcm, format, signal ?? AbortSignal.timeout(limit));
       let best: { name: string; score: number } | undefined;
       for (const p of this.profileList()) {
         const score = cosine(p.embedding, embedding);

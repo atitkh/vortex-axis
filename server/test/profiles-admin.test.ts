@@ -15,6 +15,30 @@ const BOARD_SETTINGS = [
 const find = (body: any, name: string) => body.profiles.find((p: any) => p.name === name);
 
 describe("profiles in the database", () => {
+  it("let a stored silent that is the old default follow the new one, and keep an edited one", () => {
+    const old = { label: "Silent", set: { volume: 0, listenCue: 0, taskChime: 0 }, cap: {}, capabilitiesOff: ["touch"] };
+    const load = (silent: object) => {
+      const store = new Store(":memory:");
+      // The older migration has already run on an installed hub.
+      store.setMeta("profiles.touchDefault", "1");
+      store.setMeta("profiles", JSON.stringify({ silent }));
+      return { store, silent: () => new Profiles(store).list().find((p) => p.name === "silent")! };
+    };
+    const untouched = load(old);
+    expect(untouched.silent()).toMatchObject({ capabilitiesOff: [], edited: false });
+    expect(untouched.store.getMeta("profiles")).toBeUndefined();
+    const { label: _, ...unlabelled } = old;
+    expect(load(unlabelled).silent()).toMatchObject({ capabilitiesOff: [], edited: false });
+    expect(load({ ...old, set: { ...old.set, volume: 5 } }).silent()).toMatchObject({ capabilitiesOff: ["touch"], edited: true });
+    expect(load({ ...old, capabilitiesOff: ["touch", "mic"] }).silent()).toMatchObject({ capabilitiesOff: ["touch", "mic"], edited: true });
+
+    // Only once: touch switched off again afterwards stays off.
+    const again = load(old);
+    again.silent();
+    new Profiles(again.store).put({ name: "silent", ...old });
+    expect(again.silent()).toMatchObject({ capabilitiesOff: ["touch"], edited: true });
+  });
+
   it("start as the four old profiles plus pocket", () => {
     const store = new Store(":memory:");
     const profiles = new Profiles(store);

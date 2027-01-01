@@ -48,6 +48,8 @@ export interface TurnOptions {
   wakeMargin?: () => number;
   /** Longest utterance accepted. Audio past this is dropped. */
   maxUtteranceMs: number;
+  /** The same for a recording made while a finger is held down (`trigger: "hold"`). */
+  maxHoldUtteranceMs: number;
   /** Extra time allowed for a client to report that playback finished. */
   playbackGraceMs?: number;
   /** Told about every turn once it ends: timings and outcome, never the words. */
@@ -532,8 +534,11 @@ export class TurnManager {
           chunks: [],
           startedAt: Date.now(),
           bytes: 0,
-          maxBytes: Math.floor(this.options.maxUtteranceMs * bytesPerMs),
+          maxBytes: Math.floor((startedBy === "hold" ? this.options.maxHoldUtteranceMs : this.options.maxUtteranceMs) * bytesPerMs),
         });
+        // A question waits a little past its time for somebody still answering; a held answer can be much longer.
+        const asked = this.asks.get(id);
+        if (asked && startedBy === "hold") asked.hardStop = Math.max(asked.hardStop, Date.now() + this.options.maxHoldUtteranceMs + 30_000);
         this.port.send(session, { t: "turn", turnId: message.turnId, state: "listening" });
         this.options.live?.stage(session.client, message.turnId, "voice", "listening");
         if (startedBy) this.options.live?.words(id, message.turnId, { startedBy });

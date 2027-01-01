@@ -165,7 +165,9 @@ export class FallbackSpeechToText extends Fallback<SpeechToText> implements Spee
 
   async transcribe(pcm: Buffer, format: AudioFormat, signal?: AbortSignal): Promise<string> {
     const order = this.order();
-    const limit = this.options.attemptMs ?? STT_ATTEMPT_MS;
+    // A long recording (hold to talk) takes longer to transcribe: never less than half its own length.
+    const audioMs = (pcm.length / 2 / format.channels / format.sampleRate) * 1000;
+    const limit = Math.max(this.options.attemptMs ?? STT_ATTEMPT_MS, audioMs / 2);
     let last: unknown;
     for (const [at, i] of order.entries()) {
       signal?.throwIfAborted();

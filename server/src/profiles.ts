@@ -57,12 +57,12 @@ export interface Profile {
  * The built-in profiles' defaults, on settings the boards declare (firmware `main.cpp` tables): `brightness` (10 to 255, default 200),
  * `maxFps` (a choice of 20, 30, 45, 60, default 30; the boards take 15 to 60), `volume` (0 to 100), `listenCue` and `taskChime` (toggles, 0 or 1).
  * The boards have no screen timeout, so power saver does not shorten one; the wake word stays on in both.
- * Pocket is silent's numbers plus a dim screen, for a device in a bag; manual only. Both switch touch off (a bag presses the screen).
+ * Pocket is silent's numbers plus a dim screen, for a device in a bag; manual only. Pocket also switches touch off (a bag presses the screen).
  */
 export const PROFILES: Record<string, Overrides & { label: string }> = {
   normal: { label: "Normal" },
   "power-saver": { label: "Power saver", cap: { brightness: 100, maxFps: 15 } },
-  silent: { label: "Silent", set: { volume: 0, listenCue: 0, taskChime: 0 }, capabilitiesOff: ["touch"] },
+  silent: { label: "Silent", set: { volume: 0, listenCue: 0, taskChime: 0 } },
   // Its chargeLimit is made from the hub's dockChargeLimit by overridesOf.
   dock: { label: "Dock" },
   pocket: { label: "Pocket", set: { volume: 0, listenCue: 0, taskChime: 0 }, cap: { brightness: 30 }, capabilitiesOff: ["touch"] },
@@ -133,6 +133,7 @@ export function activeProfile(
 
 const META_KEY = "profiles";
 const MIGRATED_KEY = "profiles.touchDefault";
+const SILENT_MIGRATED_KEY = "profiles.silentTouchOn";
 export const PROFILE_NAME = /^[a-z0-9-]{1,24}$/;
 
 const isBuiltIn = (name: string): boolean => Object.hasOwn(PROFILES, name);
@@ -150,25 +151,29 @@ export class Profiles {
   constructor(private readonly store: { getMeta(key: string): string | undefined; setMeta(key: string, value: string | undefined): void }) {}
 
   /**
-   * Once: a stored silent or pocket that is still the default from before they switched touch off (an admin saved it
-   * unchanged) is dropped, so it follows the code's default; later edits, even to an empty list, are kept as saved.
+   * Each once: a stored built-in that is still an older default (an admin saved it unchanged) is dropped, so it
+   * follows the code's default. Pocket from before it switched touch off, silent from when it still did. Later
+   * edits are kept as saved.
    */
   private migrated = false;
   private migrate(): void {
     if (this.migrated) return;
     this.migrated = true;
-    if (this.store.getMeta(MIGRATED_KEY)) return;
-    this.store.setMeta(MIGRATED_KEY, "1");
+    this.dropOldDefault(MIGRATED_KEY, "pocket", [], ["touch"]);
+    this.dropOldDefault(SILENT_MIGRATED_KEY, "silent", ["touch"], []);
+  }
+
+  /** Drops a stored `name` that has `had` switched off and is otherwise the default (which now has `now`). */
+  private dropOldDefault(flag: string, name: string, had: string[], now: string[]): void {
+    if (this.store.getMeta(flag)) return;
+    this.store.setMeta(flag, "1");
     const all = this.read();
-    let dropped = false;
-    for (const name of ["silent", "pocket"]) {
-      const p = all[name];
-      if (p && !p.capabilitiesOff.length && same({ ...p, capabilitiesOff: ["touch"] }, defaultProfile(name))) {
-        delete all[name];
-        dropped = true;
-      }
-    }
-    if (dropped) this.save(all);
+    const p = all[name];
+    const byDefault = defaultProfile(name);
+    if (!p || JSON.stringify(p.capabilitiesOff) !== JSON.stringify(had)) return;
+    if (!same({ ...p, label: p.label ?? byDefault.label!, capabilitiesOff: now }, byDefault)) return;
+    delete all[name];
+    this.save(all);
   }
 
   private stored(): Record<string, Profile> {
