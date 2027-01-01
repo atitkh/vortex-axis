@@ -6,6 +6,14 @@ Numbers go `0.middle.last`: the middle one for a batch of new things, the last f
 
 ## Unreleased
 
+## Board firmware 0.29.1 (Waveshare 1.8) (2027-01-01)
+
+- Cancelling a held talk no longer leaves part of the cross on the screen.
+
+## Round board firmware 0.13.1 (Waveshare 1.75) (2027-01-01)
+
+- The same as the 1.8's 0.29.1.
+
 ## Axis 0.82.0 (2027-01-01): hold to talk, server side
 
 - Hold to talk, server side: a recording sent with `trigger: "hold"` may be 120 s long (`AXIS_MAX_HOLD_UTTERANCE_MS`); others stay at 30 s. Speech recognition and voiceprint matching allow more time for long audio, and an open question waits for a held answer. Server tests only: no board sends it yet in this change, and a 2-minute recording has not been through a real speech service or the realtime voice.

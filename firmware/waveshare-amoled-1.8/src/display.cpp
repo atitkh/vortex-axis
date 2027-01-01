@@ -227,16 +227,18 @@ void toPanel(int x, int y, int &px, int &py) {
         py = y;
     }
 }
+void fillPanel(int x, int y, int w, int h, uint16_t color);
 void clearBand(int y, int rows) {
-    // Lines run along the band, so this takes one write per row whatever the rotation.
-    for (int i = 0; i < rows; i++) {
-        const int at = y + i;
-        if (at < 0 || at >= height()) continue;
-        if (rotation == 0) hline(0, at, LCD_WIDTH, RGB565_BLACK);
-        else if (rotation == 180) hline(0, LCD_HEIGHT - 1 - at, LCD_WIDTH, RGB565_BLACK);
-        else if (rotation == 90) vline(at, 0, LCD_HEIGHT, RGB565_BLACK);
-        else vline(LCD_WIDTH - 1 - at, 0, LCD_HEIGHT, RGB565_BLACK);
-    }
+    // One filled block, not a line at a time: the panel takes only even-sized writes, and single lines left half of
+    // what was there.
+    const int end = min(y + rows, height());
+    y = max(y, 0);
+    rows = end - y;
+    if (rows <= 0) return;
+    if (rotation == 0) fillPanel(0, y, LCD_WIDTH, rows, RGB565_BLACK);
+    else if (rotation == 180) fillPanel(0, LCD_HEIGHT - end, LCD_WIDTH, rows, RGB565_BLACK);
+    else if (rotation == 90) fillPanel(y, 0, rows, LCD_HEIGHT, RGB565_BLACK);
+    else fillPanel(LCD_WIDTH - end, 0, rows, LCD_HEIGHT, RGB565_BLACK);
 }
 
 void squareOnPanel(int x, int y, int size, int &px, int &py) {
